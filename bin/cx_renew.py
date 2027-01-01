@@ -174,7 +174,13 @@ def shown(home, given, container, inside):
             return inside['claude']['session']
         from cx_discord_questions import read_state  # The note of Claude belongs to another container. Its plugin for Discord knows it too.
         with contextlib.suppress(OSError, ValueError, TypeError):
-            return read_state(Path(home) / 'conversations' / f'questions-{given["pid"]}-{given["launched"]}').get('session')
+            if session := read_state(Path(home) / 'conversations' / f'questions-{given["pid"]}-{given["launched"]}').get('session'):
+                return session
+        # Without Discord, there is no plugin. Nothing else was written in this project since the start, so nothing else was opened.
+        from cx_handoff import transcript
+        path = transcript(home, 'claude', given['id'])
+        if path and not any(file != path and file.stat().st_mtime > given['started'] for file in path.parent.glob('*.jsonl')):
+            return given['id']
         return None
     from cx_open_session import displayed
     names = [name for name in inside['open'] if not child_thread(home, name)]
@@ -241,7 +247,7 @@ def inspect(home, given):
         return dict(answer, why='its conversation has not begun yet', fresh=True)
     identity = shown(home, given, container, inside)
     if not identity:
-        return dict(answer, why='CX cannot see which conversation is open in it', fixed=True)
+        return dict(answer, why='CX cannot see which conversation is open in it. Another message in it can help', fixed=True)
     now = turn(home, given['agent'], identity)
     if not now:
         return dict(answer, why='its conversation has not begun yet', fresh=True)
@@ -299,14 +305,17 @@ def move(home, given, force):
     # A message from the phone can arrive until the end. This is the last look at it.
     if turn(home, given['agent'], look['id'])['active'] is not False or (Path(home) / 'conversations' / f'deliver-{given["pid"]}').exists():
         return dict(again, why='a message is arriving', works=True)
-    for each in {launch.path: launch, state.path: state}.values():
-        each.marker.write_text(given['generation'])
-    save(state.path, state.data)
-    if not end_container(given['pid'], given['started']):
-        for each in (launch, state):
-            each.marker.unlink(missing_ok=True)
-        return dict(again, why='its container cannot be ended')
-    return dict(again, moved=True)
+    ended = False
+    try:
+        save(state.path, state.data)
+        for each in {launch.path: launch, state.path: state}.values():
+            each.marker.write_text(given['generation'])
+        ended = end_container(given['pid'], given['started'])
+    finally:
+        if not ended:  # Otherwise it would look as if the phone had it, for ever.
+            for each in (launch, state):
+                each.marker.unlink(missing_ok=True)
+    return dict(again, moved=True) if ended else dict(again, why='its container cannot be ended')
 
 
 def worker(arguments):
@@ -504,6 +513,13 @@ class Renewal:
             return  # The end of the container brings it on.
         self.holding = False
         self.moved = None
+        if task == 'move' and self.target and self.bridge.binding:  # The process could have been killed before it took its marks back.
+            from cx_handoff import Handoff
+            key = self.bridge.binding[0].key
+            with contextlib.suppress(OSError, ValueError):
+                for state in (self.bridge.binding[0], Handoff(self.bridge.menu.data_home, key['agent'], self.target, key['project'], key['account'])):
+                    if state.marker.exists() and state.marker.read_text() == self.bridge.binding[1]:
+                        state.marker.unlink()
         if answer.get('done'):
             self.settled, self.waits, self.why, self.force = self.note.get('at'), None, None, False
             self.path().unlink(missing_ok=True)
@@ -619,14 +635,13 @@ class Renewal:
         cut = None
         with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
             cut = (turn(self.bridge.menu.data_home, key['agent'], key['id']) or {}).get('active')
+        watches = [re.sub(r'^\S*(?:node|python3?)(?: -\S+)* \S*/', '', command) for command in moved.get('watches') or []]
+        ended = ('These waiting commands ended with the old container: ' + '; '.join(f'`{command}`' for command in watches)
+                 + '. Start them again in the background if you still need them, and go on as before.') if watches else ''
         if cut:  # A message arrived in the last moment.
             return notice, ('CX system message, not from the user: CX was updated in the moment in which your last turn began, and that turn was cut off. '
-                            'Look at the last message and go on with it. Check what was already done before you repeat anything.')
-        watches = [re.sub(r'^\S*(?:node|python3?)(?: -\S+)* \S*/', '', command) for command in moved.get('watches') or []]
-        if not watches:
-            return notice, None
-        return notice, ('CX system message, not from the user: CX was updated, and these waiting commands ended with the old container: '
-                        + '; '.join(f'`{command}`' for command in watches) + '. Start them again in the background if you still need them, and go on as before. Nothing else has changed.')
+                            'Look at the last message and go on with it. Check what was already done before you repeat anything. ' + ended).strip()
+        return notice, f'CX system message, not from the user: CX was updated. {ended} Nothing else has changed.' if ended else None
 
 
 if __name__ == '__main__':

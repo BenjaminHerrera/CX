@@ -1716,6 +1716,11 @@ class Menu(Case):
             self.assertFalse(await bot.at_rest() or await bot.at_rest(patient=False))
             talk.driver.activity.return_value = []
             self.assertTrue(await bot.at_rest())
+        # A message arrives while Docker answers.
+        arrived = []
+        talk.driver.activity = mock.AsyncMock(side_effect=lambda: arrived.append(1) or [])
+        with mock.patch.object(bot, 'occupied', side_effect=lambda _: bool(arrived)):
+            self.assertFalse(await bot.at_rest())
         talk.driver = mock.Mock(joined=True, busy=True)
         self.assertFalse(await bot.at_rest())
         self.assertTrue(await bot.at_rest(patient=False))  # The terminal goes on without the bot.

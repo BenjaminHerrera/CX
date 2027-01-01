@@ -5044,13 +5044,14 @@ class Bot:
 
     async def at_rest(self, patient=True):
         """Whether nobody notices when the bot starts again. What runs in a terminal goes on without it, so that cannot hold it up for ever."""
-        for channel, record in self.store.state['channels'].items():
-            talk = self.talks.get(channel)
-            if self.occupied(channel) and (patient or not (talk and talk.joined and not record.get('pending') and not talk.held and not talk.switching.locked())):
-                return False
         for talk in list(self.talks.values()):
             # The bot owns these containers, and they end with it. Work in the background can go on long after the answer.
             if talk.driver and not talk.joined and await talk.driver.activity():
+                return False
+        # Last, and without a pause behind it: a message can have arrived while Docker answered.
+        for channel, record in self.store.state['channels'].items():
+            talk = self.talks.get(channel)
+            if self.occupied(channel) and (patient or not (talk and talk.joined and not record.get('pending') and not talk.held and not talk.switching.locked())):
                 return False
         return self.ready.is_set() and self.recovered.is_set()
 

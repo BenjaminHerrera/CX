@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -222,7 +223,6 @@ def install(home, image, place, package, log):
             last = line.strip() or last
             with contextlib.suppress(OSError, ValueError):  # A full disk must not end the installer in the middle.
                 log.write(line)
-                log.flush()
         if not process.wait():
             return
     except BaseException:
@@ -262,7 +262,7 @@ def update(home, image, place, show=print):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root) as folder:
         package = unpack(download(version, digests, Path(folder)), Path(folder), version)
-        with open(os.open(root / 'log', os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), 'wb') as log:
+        with open(os.open(root / 'log', os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), 'wb', buffering=0) as log:
             install(home, image, place, package, log)
     change(home, tried={}, failed=None)
     return version
@@ -307,11 +307,17 @@ def start_daily(home, image):
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd='/')
 
 
+def stopped(*_):
+    raise KeyboardInterrupt
+
+
 def main(arguments):
     if sys.version_info < (3, 11):
         raise Problem('cx update needs Python 3.11 or newer.')
     home, image, *rest = arguments
     os.umask(0o077)
+    for name in (signal.SIGTERM, signal.SIGHUP):  # A closed terminal, or the end of the service that started it
+        signal.signal(name, stopped)
     if rest == ['--installed']:
         installed(home, image)
     elif rest == ['--due']:

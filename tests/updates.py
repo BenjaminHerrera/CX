@@ -229,9 +229,19 @@ class Update(unittest.TestCase):
         self.assertEqual(self.version(), '3.0.1')
 
     def test_a_stopped_update_leaves_a_pair(self):
-        """Ctrl-C after the new image has its name. Every open session would otherwise move again and again."""
+        """Ctrl-C, a closed terminal or the end of a service, after the new image has its name."""
         import signal
-        self.install()
+        for number in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+            with self.subTest(number):
+                self.stop_an_update(number)
+        self.set(fail=None)
+        self.cx()
+        self.assertEqual(self.version(), '3.0.1')
+
+    def stop_an_update(self, number):
+        if not self.program.exists():
+            self.install()
+        Path(str(self.fake) + '.hangs').unlink(missing_ok=True)
         before = self.docker()['tags']
         self.publish('3.0.1')
         self.set(fail='hang')
@@ -241,13 +251,10 @@ class Update(unittest.TestCase):
                 break
             time.sleep(.05)
         self.assertNotEqual(self.docker()['tags'], before)
-        os.killpg(process.pid, signal.SIGINT)
+        os.killpg(process.pid, number)
         output = process.communicate(timeout=60)[0]
         self.assertEqual((process.returncode, self.version(), self.docker()['tags']), (130, '3.0.0', before), output)
         self.assertIn('CX 3.0.0 is in use', output)
-        self.set(fail=None)
-        self.cx()
-        self.assertEqual(self.version(), '3.0.1')
 
     def test_what_fails_after_the_installation_does_not_undo_it(self):
         self.install()
@@ -353,6 +360,17 @@ class Tasks(unittest.TestCase):
         self.assertEqual(cx_tasks.tasks(found, 900), [])
         found[160] = process(152, 500, '/bin/bash', '-lc', 'npm run dev')
         self.assertEqual(cx_tasks.tasks(found, 900), [dict(kind='command', command='/bin/bash -lc npm run dev')])
+        # What the settings of Codex name as an MCP server is none of its commands.
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        (folder / 'config.toml').write_text('[mcp_servers.tickets]\ncommand = "node"\nargs = ["/workspace/main/tools/tickets/server.js", "-v"]\n[mcp_servers.plain]\ncommand = "/opt/plain"\n')
+        known = cx_tasks.servers([str(folder), str(folder / 'none')])
+        self.assertEqual(known, {'/workspace/main/tools/tickets/server.js', '/opt/plain'})
+        del found[160]
+        found[162] = process(30, 110, 'node', '/workspace/main/tools/tickets/server.js', '-v')
+        self.assertEqual(cx_tasks.tasks(found, 900, known), [])
+        self.assertEqual(len(cx_tasks.tasks(found, 900)), 1)
+        del found[162]
         # Bash replaces itself by the last command. Right after the start, only the name tells an MCP server from it.
         found[160] = process(30, 110, 'npm', 'run', 'dev')
         found[161] = process(30, 110, 'node', '/opt/cx-mcp/server.mjs')
@@ -396,10 +414,12 @@ class Tasks(unittest.TestCase):
         found = {1: process(0, began - 1, 'tini'), 7: process(1, began, 'claude')}
         (home / '.config' / 'gh').mkdir(parents=True)
         (home / '.cache').mkdir()
-        for name in ('.gitconfig', '.config/gh/hosts.yml', '.cache/x', '.bash_history'):
+        (home / 'fork' / 'src' / 'deep').mkdir(parents=True)
+        names = ('.gitconfig', '.config/gh/hosts.yml', 'fork/src/deep/new.py', 'notes.md')
+        for name in (*names, '.cache/x', '.bash_history'):
             (home / name).write_text('x')
-        self.assertEqual(cx_tasks.lost(found, str(home)), ['~/.gitconfig', '~/.config'])
-        for name in ('.gitconfig', '.config/gh/hosts.yml'):  # CX itself writes some at the start.
+        self.assertEqual(cx_tasks.lost(found, str(home)), ['~/.gitconfig', '~/notes.md', '~/.config/gh', '~/fork/src'])
+        for name in names:  # CX itself writes some at the start.
             os.utime(home / name, (time.time() - 1000, time.time() - 1000))
         self.assertEqual(cx_tasks.lost(found, str(home)), [])
 
@@ -587,7 +607,7 @@ class Terminal(unittest.TestCase):
     def test_a_cut_turn_is_named(self):
         self.renewal.moved = dict(version='3.0.1', watches=['cx-call wait abc'], lost=['~/.gitconfig'])
         self.bridge.phone = mock.Mock(key=dict(agent='codex', id='ID'))
-        for active, words in ((True, 'that turn was cut off'), (False, 'these waiting commands ended')):
+        for active, words in ((True, 'that turn was cut off'), (False, 'CX was updated. These waiting commands ended'), (True, '`cx-call wait abc`')):
             with mock.patch.object(cx_renew, 'turn', lambda *_: dict(active=active)):
                 notice, wake = self.renewal.words()
             self.assertIn(words, wake)
@@ -649,7 +669,7 @@ class Terminal(unittest.TestCase):
         self.bridge.phone = mock.Mock(key=dict(agent='codex', id='ID'))
         wake = self.renewal.words()[1]
         self.assertIn('`cx-call wait abc --for 3600`; `cx-watch file --path x`', wake)
-        self.assertTrue(wake.startswith('CX system message, not from the user'))
+        self.assertTrue(wake.startswith('CX system message, not from the user: CX was updated. These waiting commands ended'))
 
     def test_what_keeps_a_session(self):
         self.answers = dict(look=dict(why='a command runs in the background: npm run dev'))
@@ -787,7 +807,12 @@ class Look(unittest.TestCase):
         self.inside = dict(tasks=[], open=[], claude=dict(session='ID', status='idle'), lost=[])
         self.given = dict(agent='claude', id='ID', pid=1, started=2, generation='g', program=False, pending=False, image='test/image')
         self.workflows, self.portable, self.helpers, self.planned, self.image, self.now = [], None, False, False, 'sha256:old', 'sha256:new'
-        self.ended = []
+        self.ended, self.broken = [], None
+
+    def works(self, name):
+        if self.broken == name:
+            raise OSError(28, 'No space left on device')
+        return True
 
     def world(self):
         import cx_conversation
@@ -796,7 +821,8 @@ class Look(unittest.TestCase):
         stack = contextlib.ExitStack()
         for target, name, value in (
                 (cx_conversation, 'session_container', lambda *_: 'cx-2-1'), (cx_conversation, 'local_workflows', lambda *_: self.workflows), (cx_conversation, 'launches', lambda *_: []),
-                (cx_conversation, 'end_container', lambda *given: not self.ended.append(given)), (cx_handoff, 'scratch', lambda *_: True), (cx_handoff, 'save', lambda *_: None),
+                (cx_conversation, 'end_container', lambda *given: self.works('end_container') and not self.ended.append(given)), (cx_handoff, 'scratch', lambda *_: True),
+                (cx_handoff, 'save', lambda *_: self.works('save')),
                 (cx_open_session, 'displayed', lambda *_: None), (cx_renew, 'find', lambda *_: self.state), (cx_renew, 'other', lambda _, state, identity: state),
                 (cx_renew, 'turn', lambda _, __, identity: self.turns.get(identity)), (cx_renew, 'portable', lambda *_: self.portable), (cx_renew, 'child_thread', lambda _, name: name == 'child'),
                 (cx_renew, 'helpers', lambda *_: self.helpers), (cx_renew, 'planned', lambda *_: self.planned), (cx_renew, 'container_tasks', lambda *_: self.inside),
@@ -845,7 +871,15 @@ class Look(unittest.TestCase):
         self.assertTrue(self.look()['works'])
         self.turns['NEXT']['active'] = False
         self.assertEqual((self.look()['why'], self.look()['id']), (None, 'NEXT'))
-        self.inside['claude'] = None  # Another container has written its note over this one, and no plugin says it.
+        # Another container has written its note over this one, and no plugin says it.
+        self.inside['claude'] = None
+        folder = self.home / 'history' / 'claude' / 'projects' / 'x'
+        folder.mkdir(parents=True)
+        for name in ('ID', 'NEXT'):
+            (folder / f'{name}.jsonl').write_text('{}')
+        os.utime(folder / 'NEXT.jsonl', (1, 1))
+        self.assertEqual(self.look()['id'], 'ID')  # Nothing else was written in this project since the start.
+        os.utime(folder / 'NEXT.jsonl')
         self.assertIn('cannot see which conversation', self.look()['why'])
         self.assertTrue(self.look()['fixed'])
         self.inside['open'] = ['NEXT', 'child']
@@ -869,6 +903,13 @@ class Look(unittest.TestCase):
         self.assertEqual(self.state.data['phone'], True)
         self.ended.clear()
         self.assertEqual(self.move('stop')[0]['why'], 'it is in use')
+        for broken in ('save', 'end_container'):  # A full disk, or a process that was killed in this moment
+            self.state.marker.unlink.reset_mock()
+            self.broken = broken
+            with self.assertRaises(OSError):
+                self.move()
+            self.broken = None
+            self.assertTrue(self.state.marker.unlink.called, broken)
         answer = self.move(late=dict(active=True, path='x'))[0]  # A message from the phone, after the last complete look
         self.assertEqual((answer['why'], answer['works'], self.ended), ('a message is arriving', True, []))
         self.inside['tasks'] = [dict(kind='command', command='npm run dev')]

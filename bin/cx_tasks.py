@@ -10,7 +10,8 @@ import sys
 import time
 
 STARTUP = 45  # Seconds after the start of the assistant in which its own helpers appear
-LOST = ('.gitconfig', '.git-credentials', '.netrc', '.npmrc', '.pypirc', '.ssh', '.aws', '.kube', '.docker', '.gnupg', '.config', '.local/bin', '.local/lib')  # The home folder ends with the container.
+# The home folder ends with the container. Everything new in it counts, except what programs note for themselves.
+NOISE = ('.cache', '.npm', '.local/share', '.local/state', '.codex', '.claude', '.claude.json', '.bash_history', '.python_history', '.node_repl_history', '.lesshst', '.viminfo', '.wget-hsts', '.sudo_as_admin_successful')
 SHELLS = {'sh', 'bash', 'dash', 'zsh', 'fish'}
 OWN = re.compile(r'/(?:usr/local/bin|opt/cx[\w.-]*)/(?:cx_codex_open\.py|cx-workflow session-activity)')
 OWN_PART = re.compile(r'/usr/local/bin/cx_codex_open\.py\b')
@@ -59,11 +60,27 @@ def assistant(found):
     return min(rows)[2] if rows else None
 
 
+def servers(folders=None):
+    """Words from which the MCP servers in the settings of Codex can be recognized."""
+    import tomllib
+    found = set()
+    for folder in folders or (os.environ.get('CODEX_HOME', ''), '/workspace/main/.codex', '/workspace/.codex'):
+        try:
+            with open(os.path.join(folder, 'config.toml'), 'rb') as file:
+                rows = tomllib.load(file).get('mcp_servers', {}).values()
+            for row in rows:
+                words = [str(word) for word in [row.get('command', ''), *row.get('args', [])]]
+                found |= {word for word in words[1:] if len(word) > 3 and not word.startswith('-')} or {word for word in words[:1] if len(word) > 3}
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue
+    return found
+
+
 def line(words):
     return ' '.join(' '.join(words).split())
 
 
-def tasks(found, me):
+def tasks(found, me, known=()):
     children = {}
     for pid, item in found.items():
         children.setdefault(item['parent'], []).append(pid)
@@ -99,8 +116,9 @@ def tasks(found, me):
         name = os.path.basename(item['words'][0]).lstrip('-')
         shell = name in SHELLS and any(re.fullmatch('-[a-z]*c[a-z]*', word) for word in item['words'][1:3])
         part = not shell and (name.startswith('codex') or bool(OWN_PART.search(line(item['words']))))  # Codex starts parts of itself with the first turn. What they run counts.
-        # Claude runs its commands below a shell. Codex starts them like its MCP servers, so there only what calls itself one is a helper.
-        helper = item['start'] <= began + STARTUP and (not codex or 'mcp' in line(item['words']).lower())
+        # Claude runs its commands below a shell. Codex starts them like its MCP servers, so there only what its settings name is a helper.
+        text = line(item['words'])
+        helper = item['start'] <= began + STARTUP and (not codex or 'mcp' in text.lower() or any(word in text for word in known))
         if pid not in above and pid not in outside and not part and item['start'] >= began and (shell or not helper):
             if program(item['words']) and not shell:
                 rows.append(dict(kind='program', command=line(item['words'])[:200]))
@@ -160,19 +178,29 @@ def lost(found, home=None):
             began = time.time() - float(file.read().split()[0]) + found[pid]['start'] + STARTUP
     except (OSError, KeyError, ValueError):
         return []
-    for name in LOST:
-        top = os.path.join(home, name)
-        files = [top] if os.path.isfile(top) else (os.path.join(folder, item) for folder, _, items in os.walk(top) for item in items)
-        for path in files:
-            try:
-                if os.lstat(path).st_mtime > began:
-                    names.append('~/' + name)
-                    break
-            except OSError:
-                continue
-    return names
+    def new(path):
+        try:
+            return os.lstat(path).st_mtime > began
+        except OSError:
+            return False
+    count = 0
+    for folder, folders, files in os.walk(home):
+        place = os.path.relpath(folder, home)
+        inside = lambda name: name if place == '.' else f'{place}/{name}'
+        folders[:] = sorted(name for name in folders if inside(name) not in NOISE)
+        count += len(files)
+        if any(inside(name) not in NOISE and new(os.path.join(folder, name)) for name in files):
+            if place == '.':
+                names += ['~/' + name for name in sorted(files) if name not in NOISE and new(os.path.join(folder, name))]
+            else:  # The name of its first two folders says enough.
+                names.append('~/' + '/'.join(place.split('/')[:2]))
+                if place.count('/'):
+                    folders[:] = []
+        if count > 50000:
+            break
+    return list(dict.fromkeys(names))[:10]
 
 
 if __name__ == '__main__':
     everything = processes()
-    json.dump(dict(tasks=tasks(everything, os.getpid()), open=conversations(everything), claude=claude(everything), lost=lost(everything)), sys.stdout)
+    json.dump(dict(tasks=tasks(everything, os.getpid(), servers()), open=conversations(everything), claude=claude(everything), lost=lost(everything)), sys.stdout)
