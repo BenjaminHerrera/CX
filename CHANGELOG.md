@@ -2,9 +2,9 @@
 
 # 📜 Changelog
 
-<a id="next"></a>
+<a id="2110"></a>
 
-## 🔄 Next version
+## 🔄 2.11.0 — 2027-01-01
 
 An answer can wait for other issues, and nobody has to be there when they are done.
 
@@ -14,6 +14,10 @@ An answer can wait for other issues, and nobody has to be there when they are do
   looks itself, also in other repositories, and gives the answer once, together with the merge commits. It survives an update, a restart of the computer
   and the end of the session. If an issue was closed without a merged pull request, or the question has changed, CX asks you instead.
   See [An Answer That Waits](docs/WORKFLOWS.md#saved-answers). ([#186](https://github.com/BenjaminHerrera/CX/issues/186))
+
+### 🐛 Fixed
+
+- CX took a part of names such as `task-scheduler` for a token and removed it from its own status texts.
 
 <a id="2101"></a>
 
