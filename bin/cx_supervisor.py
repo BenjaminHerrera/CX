@@ -50,6 +50,7 @@ IDLE = 900                   # How long issues may only wait for a place before 
 ENDED = ('done', 'cancelled', 'failed', 'skipped', 'parked')
 LATE = 600  # So long can a process of a stopped worker need to end
 REPLY = 30  # So long a command waits for the answer of a batch
+READS = 6                    # By then a batch has read what it was told
 YIELDS = 1800  # An issue that has only waited for this long gives its place to other queues
 HELD = ('question', 'recovery', 'owner', 'run-limit', 'paused', 'parked', 'unreadable', 'usage-limit')  # States in which others wait for an issue
 TIERS = tiers()              # Standard, Extended and Marathon. How often CX goes on by itself, before the owner has to look
@@ -388,6 +389,7 @@ class Queue:
     def rows(self):
         """Every issue of the queue with its saved state. A part that cannot be read is named, and the rest stays visible."""
         record = self.record
+        began = self.now()
         # The batch comes first. An issue that starts in between is then only missing here, and not unreadable.
         batch = json.loads(self.command('workflows', 'list', record['project'], '--batch', record['id'], '--json')) if record['kind'] == 'batch' else None
         listed = json.loads(self.command('workflows', 'list', record['project'], '--json'))
@@ -400,6 +402,7 @@ class Queue:
                 self.take_back(batch)
             rest = moment(batch.get('rest'))
             record.update(tier=batch.get('tier') or 'standard', rest=batch['rest'] if rest and rest > self.now() else None, engine=batch.get('engine'), service=batch.get('service'), moving=bool(batch.get('moving')), batch=batch['saved'], alive=batch['alive'], board=batch.get('board'), refused=batch.get('refused') or {})
+            heard(record, began)
             record.update({name: batch.get(name) for name in ('watch', 'watched', 'watchFailed', 'github')})
             for name in ('cli', 'account'):
                 record[name] = record.get(name) or batch.get(name)
@@ -1919,7 +1922,7 @@ def share_places(store, cx, now=None):
             else:
                 most = record.get('max') or 2
                 wanted = busy + sum(entry.get('state') in ('queued', 'revised', 'stopped') or bool(entry.get('ready')) for entry in entries)
-                given = record['places'] if record.get('places') is not None else most
+                given = max(record['places'] if record.get('places') is not None else most, record.get('lent') or 0)
                 if record.get('alive', True):  # One that does not run reads the new number before it starts anything.
                     known = (record.get('known') or {}).get('places')
                     given = max(given, most if known is None and record.get('known') else known or 0)
@@ -1938,6 +1941,15 @@ def share_places(store, cx, now=None):
             give(store, cx, record, max(0, gets) if record['kind'] == 'workflows' else running + max(0, gets - busy), now)
 
 
+def heard(record, began):
+    """Whether the batch has read its last number. Only a look that began after the number was given can tell.
+
+    Until then, the batch can have used a larger one, and its saved state can be older than both.
+    """
+    if began > record.get('told', 0) and (not record.get('alive') or (record.get('known') or {}).get('places') == record.get('places')):
+        record.pop('lent', None)
+
+
 def give(store, cx, record, places, now=None):
     # A living batch says what it knows. If that stays wrong, it is told again.
     now, known = now or time.time(), record.get('known') or {}
@@ -1954,9 +1966,15 @@ def give(store, cx, record, places, now=None):
             except (Problem, OSError) as error:
                 store.event(record, 'error', error=words(error))
                 return
+        most, clocks = record.get('max') or 2, record.setdefault('clocks', {})
+        before, after = (most if value is None else value for value in (record.get('places'), places))
         record.update(places=places, told=now)
         if record['kind'] == 'workflows':
-            record.setdefault('clocks', {})['next'] = 0  # CX itself pauses or continues them, so look at once.
+            clocks['next'] = 0  # CX itself pauses or continues them, so look at once.
+        else:
+            record['lent'] = max(before, after, record.get('lent') or 0)
+            if after < before:  # Another queue waits for it.
+                clocks['next'] = min(clocks.get('next', 0), now + READS)
         store.write(f'{record["id"]}.json', record)
 
 
