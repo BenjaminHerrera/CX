@@ -1558,6 +1558,18 @@ class RevisionHostTests(unittest.TestCase):
             self.assertEqual(calls.pop()[0][-6:], ['--session', 'claude:' + A, '--cli', 'claude', '--account', 'smoke'])
             ask('supervise', A, '--stop', session=B)
             self.assertEqual(calls.pop()[0], ['workflows', 'supervise', A, '--stop', '--project', '/projects/my app', '--from-session'])
+            # An answer that waits for other issues. Its words travel in a private file, because they can be long.
+            def saved(command, **options):
+                calls.append((command[1:], (Path(command[command.index('--text-file') + 1]).read_text(), Path(command[command.index('--text-file') + 1]).stat().st_mode & 0o777)))
+                return SimpleNamespace(returncode=0, stdout='{}', stderr='')
+            with patch.object(host.subprocess, 'run', side_effect=saved):
+                ask('supervise', A, '--answer', '38', '--after', 'me/backend#62,#85', text='Repeat it. --stop\nNow.', session=B)
+            command, text = calls.pop()
+            self.assertEqual((command[:9], text), (['workflows', 'supervise', A, '--answer', '38', '--after', 'me/backend#62,#85', '--project', '/projects/my app'], ('Repeat it. --stop\nNow.', 0o600)))
+            self.assertEqual((command[9:11], '--session' in command), (['--from-session', '--text-file'], False))
+            for given, values in (([A, '--stop'], dict(text='x')), ([A, '--answer', '1', '--text-file', '/etc/passwd'], {}), ([A, '--answer', '1'], dict(text=5)), ([A, '--answer', '1'], dict(text='x' * 70000))):
+                with self.subTest(given), self.assertRaises(ValueError):
+                    ask('supervise', *given, **values)
             # Workers read what strangers write in issues. They cannot start or stop a queue on the computer.
             for changed, environment in ((arguments + ['image', '--cx-workflow-control'], {}), (arguments, dict(CX_HOST_BATCH_INSTANCE='a'*32))):
                 with patch.dict(os.environ, environment), self.assertRaisesRegex(ValueError, 'cannot authorize owner controls'):

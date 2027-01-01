@@ -27,7 +27,7 @@ const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [
        cx-workflow issues NN NN... [--parallel [--ignore-overlap] [--max N] [--budget TOKENS]] [--limits TIER] [--limits-for NN=TIER] [--dry-run] --authorize [--background [--parent-current | --parent-target FILE]]
        cx-workflow issues --resume ID --authorize [--background]
        cx-workflow supervise NN...|--board REF [--project DIR] [--board-status A,B] [--max-active N [--share-limit [--across-repositories]]] [--limits TIER] [--limits-for NN=TIER] [--max-rounds N] [--tokens-per-day N] [--exclusive N,N] [--check NAME=CMD] [--check-for NN:NAME=CMD] [--skip-check NN=NAME] [--continue-drafts | --draft NN=PR] [--policy FILE|-] [--ask-owner] --authorize [-- BATCH OPTIONS]
-       cx-workflow supervise QUEUE --add NN[,NN...]|--retry NN|--max-active N|--share-limit [--across-repositories]|--check-for NN:NAME=CMD|--skip-check NN=NAME|--limits TIER|--limits-for NN=TIER|--max-rounds N|tier|--tokens-per-day N|none|--restart|--stop | supervision-status [QUEUE] [--json] | supervision-events QUEUE [--since N]
+       cx-workflow supervise QUEUE --add NN[,NN...]|--retry NN|--max-active N|--share-limit [--across-repositories]|--check-for NN:NAME=CMD|--skip-check NN=NAME|--limits TIER|--limits-for NN=TIER|--max-rounds N|tier|--tokens-per-day N|none|--restart|--stop | supervise QUEUE --answer NN --text WORDS|--text-file FILE|- --after REF[,REF...] | --answer NN --withdraw | supervision-status [QUEUE] [--json] | supervision-events QUEUE [--since N]
        cx-workflow validate --brief FILE
        cx-workflow start --brief FILE --authorize [--background] [--parent-target FILE | --parent-current]
        cx-workflow parent register ID (--target FILE | --current) --authorize
@@ -2630,12 +2630,13 @@ async function reviewIssue(state, backend, head, signal, turn = ask) {
     if (state.github?.maintainerFeedback) state.github.reviewerCursor = state.github.maintainerFeedback.length;
     if (state.active.bashDenied) p.review.bashDenied = true;
     if (answer) answer.judged = true;
+    p.review.secrets = [...new Set([...(state.secrets || []), ...watchSecrets(state)])];  // As they were now, so that a second try posts the same.
   }
   const review = p.review;
   if (novel) review.novel = true;
   save(state);
   if (review.head !== head) throw Error('Review round HEAD changed');
-  await backend.postReview(state,review);
+  await backend.postReview(state, {...review, body:facts.hideIn(review.body, review.secrets, namedByIssue(state).join('\n'))});
   review.failedChecks = state.checks.filter(row => row.code !== 0).map(row => row.name);
   review.failedHosted = failures.map(row => String(row.name || row.file || 'Actions workflow ' + row.workflow));
   // The checks started with the push, and a review with findings sends the next worker before anybody looks at them again.
@@ -2869,6 +2870,11 @@ function assertImplementationDispatch(state) {
       !Number.isSafeInteger(dispatch.corrections) || dispatch.corrections<0 || dispatch.corrections + (dispatch.correction ? 1 : 0) > Math.max(correctionLimit(state), dispatch.limit || 0) || state.github?.intent)
     throw Error('Implementation dispatch is missing or stale; owner reconciliation or brief revision is required');
 }
+// An answer that waited for other issues names their pull requests and commits.
+function watchSecrets(state) {
+  try { return state.batchId ? readBatch(state.batchId).watchSecrets || [] : []; }
+  catch { return []; }
+}
 // What the issue itself names. A question about it can use fewer words.
 function namedByIssue(state) {
   let issue = {};
@@ -2955,12 +2961,15 @@ async function prepareIssue(state, backend, signal) {
       save(state);
       return;
     }
+    // The title of the pull request is public as well.
+    const title = state.brief.github?.title, shown = facts.hideIn(title, [...(state.secrets || []), ...watchSecrets(state)], namedByIssue(state).join('\n'));
+    if (title !== shown) state.brief = {...state.brief, github:{...state.brief.github, title:shown}};
     progress.authored = true;
     save(state);
     journal(state, 'issue-authored', {digest: briefDigest(state.brief)});
   }
   takeChecks(state);  // So that the public plan names the checks that count.
-  const body = preset.publicBrief({...state, brief:facts.hideIn(state.brief, state.secrets, namedByIssue(state).join('\n'))});
+  const body = preset.publicBrief({...state, brief:facts.hideIn(state.brief, [...(state.secrets || []), ...watchSecrets(state)], namedByIssue(state).join('\n'))});
   if (Buffer.byteLength(body) > 49152 || redact(body) !== body) {
     // Nothing was sent. Plan again with the next answer instead of asking for a recovery.
     Object.assign(state, {status:'blocked', active:null, error:'CX did not post the plan. It is too long, or a part of it looks like a token or password, such as "password: value". How should CX word it?'});
@@ -4497,6 +4506,12 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
       }
       if (request?.rest === null || typeof request?.rest === 'string' && Date.parse(request.rest)) { if (request.rest) batch.rest = request.rest; else delete batch.rest; room = true; }
       if (request?.limits && typeof request.limits === 'object') again += otherLimits(request.limits, request.reply);
+      if (Array.isArray(request?.watch)) {
+        batch.watch = watchList(request.watch);
+        delete batch.watched;  // Only a look from now on counts.
+        delete batch.watchFailed;
+        watchNext = 0;
+      }
       if (Array.isArray(request?.checks)) again += otherChecks(request.checks.filter(option => typeof option === 'string').slice(0,100), request.reply);
       for (const number of numbers) if (!known(number)) delete batch.refused?.[number];  // Asked again, so look at once.
       for (const row of batch.plan) if (numbers.includes(row.issue) && failedStart(row)) {
@@ -4510,6 +4525,30 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
     }
     if (room) wake();
     return again;
+  };
+  // What a saved answer of the owner waits for. The supervisor gives the answer, and CX looks here, because only the queue has a login.
+  let watchNext = 0;
+  const watchList = names => [...new Set((Array.isArray(names) ? names : []).filter(name => typeof name === 'string' && facts.references([name], repository).length === 1))].slice(0,facts.MOST);
+  const lookWatched = async () => {
+    if (!batch.watch?.length || now() < watchNext) return;
+    const rows = [];
+    try {
+      for (const asked of batch.watch) {
+        if (stop()) return;
+        const [row] = facts.references([asked], repository);
+        rows.push({asked, ...await facts.lookAt(execute, row, {issuesOf:(pull, home) => preset.issuesOfPull({title:pull.title, body:pull.body, head:{ref:pull.headRefName || ''}}, home)})});
+      }
+      batch.watched = {at:new Date().toISOString(), rows};
+      delete batch.watchFailed;
+      // As in githubStates: this may help to decide, and is never published.
+      const foreign = rows.flatMap(row => [{name:row.name}, ...row.pulls]).filter(pull => !pull.name.toLowerCase().startsWith(repository.toLowerCase() + '#')).flatMap(pull => [pull.name, pull.commit]).filter(Boolean).map(value => value.toLowerCase());
+      if (foreign.length) batch.watchSecrets = [...new Set([...(batch.watchSecrets || []), ...foreign])].slice(-100);
+      watchNext = now() + 120000 + 5000 * rows.length;
+    } catch (error) {
+      batch.watchFailed = {since:batch.watchFailed?.since || new Date().toISOString(), error:redact(error.message).slice(0,240)};
+      watchNext = now() + 120000;
+    }
+    saveBatch(batch);
   };
   // Ask now and then whether the issues outside are closed, and whether the text still names them.
   const lookOutside = async () => {
@@ -4663,6 +4702,7 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
     if (batch.asked?.some(due)) added += await add(batch.asked);
     if (batch.board && !stop()) added += await look(full);
     if (!stop()) added += await lookOutside();
+    if (!stop()) await lookWatched();
     if (added) wake();
     return added > 0;
   };
@@ -4680,7 +4720,7 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
   // The same applies while an issue waits for one outside of the queue.
   // A board that has just failed: its cards still show an earlier state, and the owner can have moved some back. Three tries, a few minutes.
   const boardAgain = () => batch.board?.failed > 0 && batch.board.failed <= 3 && !batch.board.lasting && next > now() - 60000 && next <= now() + 300000;
-  source.waits = () => boardAgain() || !!batch.asked?.some(number => !known(number) && unread.has(number) && !batch.refused?.[number]) || !batch.stopped && batch.plan.some(outside);
+  source.waits = () => boardAgain() || !!batch.asked?.some(number => !known(number) && unread.has(number) && !batch.refused?.[number]) || !batch.stopped && (batch.plan.some(outside) || !!batch.watch?.length);
   // Before the lock is released. A later step would write over the next owner of the batch.
   source.apply = requests;
   source.close = async () => { closed = true; await running?.catch(() => {}); };
@@ -4806,6 +4846,7 @@ async function issueBatch(args, restart) {
     }
     batch.service = process.env.CX_BATCH_SERVICE;
     batch.engine = process.env.CX_ENGINE || null;  // Which image this is. The supervisor compares it with the installed one.
+    batch.watch ||= [];  // That this version can wait for other issues with a saved answer
     delete batch.moving;
     if (supervised) { batch.supervised = true; delete batch.stopped; }
     else if (args[0] === '--resume' && !answeredOnly && !restart && batch.supervised) {
@@ -4923,7 +4964,7 @@ async function issueBatch(args, restart) {
     source.apply();  // What was asked for while nothing ran, for example another limit
     for (const row of batch.dryRun ? [] : batch.plan) settleTier(batch, row);
     if (!batch.dryRun && refreshBatch(batch, false, true)) saveBatch(batch);  // It can have brought a stopped issue back.
-    if (batch.status === 'finished' && !batch.dryRun && (await source(true) || batch.plan.some(row => row.outcome === 'announcing' || row.outcome === 'pending' && !row.parked))) {
+    if (batch.status === 'finished' && !batch.dryRun && (await source(true) || !batch.stopped && batch.watch?.length || batch.plan.some(row => row.outcome === 'announcing' || row.outcome === 'pending' && !row.parked))) {
       delete batch.finished;
       batch.status = 'running';
       saveBatch(batch);
@@ -4959,8 +5000,8 @@ async function issueBatch(args, restart) {
       const limited = () => batch.plan.some(row => row.outcome === 'needs-recovery' && row.workflowId && atUsageLimit(row.workflowId));
       let fullLook = 0;
       const more = async () => {
-        // While an issue waits for one outside, which can take days, the board is read as rarely as during work.
-        const full = !batch.plan.some(waitsOutside(batch)) || Date.now() - fullLook > 300000;
+        // While an issue or a saved answer waits for one outside, which can take days, the board is read as rarely as during work.
+        const full = !batch.plan.some(waitsOutside(batch)) && !batch.watch?.length || Date.now() - fullLook > 300000;
         if (full) fullLook = Date.now();
         if (await source(full)) return true;
         // A comment that GitHub has not confirmed yet holds back its issue. Wait for it instead of ending.
@@ -5105,12 +5146,12 @@ async function main(args, dispatch, stoppedBatch) {
   if (['supervise','supervision-status','supervision-events'].includes(args[0])) {
     if (process.env.CX_WORKFLOW_ID) throw Error('Workflow workers cannot authorize owner controls');
     const op = args[0], border = args.includes('--') ? args.indexOf('--') : args.length;
-    const given = [...args.slice(1,border).flatMap(arg => { const [, name, value] = /^(--(?:board|board-status|max-active|exclusive|interval|add|retry|since|check|check-for|skip-check|limits|limits-for|max-rounds|tokens-per-day|draft|policy|project))=([^]*)$/.exec(arg) || []; return name ? [name, value] : [arg]; }), ...args.slice(border)];
+    const given = [...args.slice(1,border).flatMap(arg => { const [, name, value] = /^(--(?:board|board-status|max-active|exclusive|interval|add|retry|since|check|check-for|skip-check|limits|limits-for|max-rounds|tokens-per-day|draft|policy|project|answer|after|question|text|text-file))=([^]*)$/.exec(arg) || []; return name ? [name, value] : [arg]; }), ...args.slice(border)];
     if (given.includes('--help')) return console.log(usage);
     let policy;
     // The repository is the one in which the command runs. The host only knows the folder that the session shares.
     let place;
-    if (op === 'supervise' && !['--stop','--retry','--restart'].some(name => given.includes(name))) {
+    if (op === 'supervise' && !['--stop','--retry','--restart','--answer'].some(name => given.includes(name))) {
       const end = given.includes('--') ? given.indexOf('--') : given.length, named = given.indexOf('--project');
       if (named >= 0 && named < end) {
         if (named + 1 >= end) throw Error('Provide --project FOLDER');
@@ -5127,11 +5168,19 @@ async function main(args, dispatch, stoppedBatch) {
       policy = fs.readFileSync(given[at+1] === '-' ? 0 : given[at+1],'utf8');
       given.splice(at,2);
     }
+    let words;
+    for (const name of ['--text','--text-file']) {
+      const where = given.indexOf(name);
+      if (where < 0) continue;
+      if (words !== undefined || given[where+1] === undefined) throw Error('Give the answer once, with --text WORDS or --text-file FILE');
+      words = name === '--text' ? given[where+1] : fs.readFileSync(given[where+1] === '-' ? 0 : given[where+1],'utf8');
+      given.splice(where,2);
+    }
     // In a session, the owner asked for work without further input. An assistant decides ordinary questions,
     // unless the policy says something else.
     if (owner >= 0) given.splice(given.indexOf('--ask-owner'),1);
-    else if (op === 'supervise' && !given.some(arg => ['--stop','--add','--retry','--restart'].includes(arg))) given.unshift('--decide');
-    process.stdout.write(await workflowSessions.supervision(op,given,policy,op === 'supervise' ? startingSession(process.env.CX_AGENT) : undefined,place));
+    else if (op === 'supervise' && !given.some(arg => ['--stop','--add','--retry','--restart','--answer'].includes(arg))) given.unshift('--decide');
+    process.stdout.write(await workflowSessions.supervision(op,given,policy,op === 'supervise' ? startingSession(process.env.CX_AGENT) : undefined,place,words));
     return;
   }
   const originalArgs = args;

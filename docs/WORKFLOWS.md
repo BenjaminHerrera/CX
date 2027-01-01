@@ -461,6 +461,28 @@ have, in `guidance` or in a rule with only `issues` for this one. CX then gives 
 files [in Discord](DISCORD.md#follow-issue-workflows). To avoid the stop, approve known files by their exact names in
 [the policy](#keep-a-queue-moving), or for all issues at the start with `-- --approve-sensitive-path deploy/app.yaml`.
 
+<a id="saved-answers"></a>
+
+**An answer that waits for other issues.** Sometimes you have decided, but something else has to be merged first. Save the
+answer, and CX gives it once at the right time, also if the session that saved it is closed or CX was updated:
+
+```bash
+cx workflows supervise QUEUE --answer 38 --text "Repeat the test on both merges." --after OWNER/REPO#62,#85
+cx workflows supervise QUEUE --answer 38 --withdraw     # take it back
+```
+
+- **Done means proven.** Each issue has to be closed as completed, and a merged pull request has to belong to it: one of CX, one that GitHub
+  links with the issue, or one that says `Refs #62` or `Part of #62` and was merged into the default branch within the last hour before the issue was closed. A revert does not count. If you name a
+  pull request, it has to be merged. CX adds the pull requests and their merge commits to your answer, so that the worker knows them.
+- **CX asks you instead of guessing** if an issue was closed without such a pull request, was closed as not planned or cannot be read. It keeps
+  looking, so reopening an issue is enough.
+- **It belongs to one question.** If the issue asks something else meanwhile, CX does not give the answer and tells you. If you answer the question
+  yourself or give the issue a new brief, the saved answer is dropped.
+- **Two issues cannot wait for each other.** CX refuses that. If what it waits for stands still or was cancelled in the same queue, CX tells you.
+- Until then, no assistant decides this question. You can still answer it yourself at any time. The other issues of the queue go on.
+
+In a session, just say it: *when #62 of the backend and #85 are merged, give this answer to #38*.
+
 **What CX looks up itself:** the state of the issues and pull requests that an issue or a question names, the first 20, also in
 other repositories that the login of the queue can read. So nobody has to ask whether something is closed or merged. These
 states only go to the assistants. Before CX posts the plan of an issue, it removes commits and pull requests of other repositories that the issue does not name itself.

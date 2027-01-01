@@ -2,6 +2,7 @@
 // One unattended queue in which nearly every issue meets a problem that stopped CX before 2.7.4, or that needs a person.
 // Real: the scheduler, the workflows, Git and the worktrees. Simulated: GitHub, Codex and the clock. No network, no Docker.
 // With the argument "marathon", one issue needs more than 60 rounds, with an update, a killed queue and the limit of a day in between.
+// With the argument "saved", a queue has ended with a question, and its answer waits for an issue in another repository.
 // With the argument "machines", GitHub gives the checks of some issues no machine for a while, as if the included minutes were used up.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -13,10 +14,10 @@ import {randomUUID} from 'node:crypto';
 import parent from '../container/cx-workflow-parent.cjs';
 
 const here = import.meta.dirname, fixtures = path.join(here, 'fixtures/queue'), runtime = path.join(here, '../container/cx-workflow');
-const MACHINES = process.argv[2] === 'machines', MARATHON = process.argv[2] === 'marathon', ROUNDS = 62, SPEED = 120;
+const MACHINES = process.argv[2] === 'machines', SAVED = process.argv[2] === 'saved', MARATHON = process.argv[2] === 'marathon', ROUNDS = 62, SPEED = 120;
 const ISSUES = MARATHON ? {
   1: ['its reviewers find something new again and again', {reviewer:Array(ROUNDS).fill('new-findings')}], 2: ['it has nothing to do with that', {}], 3: ['it waits for the first one', {}, {after:1}],
-} : MACHINES ? {
+} : SAVED ? {1:['it asks for something that only the owner knows, and its reviewer quotes the answer', {author:['needs-device'], reviewer:['quotes']}]} : MACHINES ? {
   1: ['its checks get a machine only the third time', {}],
   2: ['it has nothing to do with that', {}], 3: ['the same', {}], 4: ['the same', {}], 5: ['the same', {}],
   6: ['it waits for the first one', {}, {after:1}],
@@ -48,7 +49,7 @@ const world = {
   ...(MACHINES && {withoutMachine:{1:2}}),
   issues:Object.entries(ISSUES).map(([number, [, does, {after} = {}]]) => ({number:Number(number), title:'Add Item ' + number, does,
     body:(after ? 'Depends on #' + after + '\n\n' : '') + (number === '18' ? 'Use the result of #2 and of other/app#5.\n\n' : '') + 'Add `items/' + number + '.txt`.'})),
-  refusals:MACHINES || MARATHON ? [] : [
+  refusals:MACHINES || MARATHON || SAVED ? [] : [
     {method:'GET', path:'/pulls/\\d+$', status:401, after:9}, {method:'GET', path:'/pulls/\\d+$', status:403, after:30}, {method:'GET', path:'/issues/3$', status:404, after:2},
     {method:'POST', path:'/issues/\\d+/comments$', status:403, after:14},
     {method:'PUT', path:'/merge-async$', status:409}, {method:'PUT', path:'/merge-async$', status:502, after:1},  // Refused, and never arrived
@@ -66,7 +67,7 @@ fs.appendFileSync('lock.json', ' ');
 const top = fs.mkdtempSync(path.join(process.env.CX_TEST_TMP || os.tmpdir(), 'cx-queue-')), project = top + '/project', github = top + '/github', store = top + '/workflows';
 const realGit = execFileSync('sh', ['-c', 'command -v git'], {encoding:'utf8'}).trim();
 const env = {PATH:fixtures + ':' + process.env.PATH, HOME:top, TMPDIR:top, LANG:'C.UTF-8', GIT_CONFIG_GLOBAL:top + '/gitconfig', NODE_OPTIONS:'--require=' + JSON.stringify(fixtures + '/preload.cjs'),
-  QUEUE_TEST_DIR:github, QUEUE_TEST_GIT:realGit, QUEUE_TEST_EPOCH:String(Date.now()), ...((MACHINES || MARATHON) && {QUEUE_TEST_SPEED:String(SPEED)}), CX_ENGINE:'a'.repeat(16), GH_TOKEN:'fixture-token',
+  QUEUE_TEST_DIR:github, QUEUE_TEST_GIT:realGit, QUEUE_TEST_EPOCH:String(Date.now()), ...((MACHINES || MARATHON || SAVED) && {QUEUE_TEST_SPEED:String(SPEED)}), CX_ENGINE:'a'.repeat(16), GH_TOKEN:'fixture-token',
   CX_WORKFLOW_HOME:store, CX_AGENT:'codex', CX_ACCOUNT:'fixture', CX_AUTH_MODE:'subscription', CX_BATCH_SERVICE:'cx-1-1/' + 'a'.repeat(32)};
 const git = (...args) => execFileSync(realGit, ['-C', project, ...args], {env, encoding:'utf8'}).trim();
 const cx = (args, input) => spawnSync(process.execPath, [runtime, ...args], {env, cwd:project, input, encoding:'utf8', timeout:60000});
@@ -198,6 +199,51 @@ try {
       assert.ok(size < 2 * 1024 * 1024, 'record ' + size);
     });
     console.log(passed + ' queue checks passed; one issue with ' + ROUNDS + ' rounds');
+  } else if (SAVED) {
+    const state = () => read(path.join(store, 'batches', batch, 'state.json')), sha = 'c'.repeat(40);
+    const tell = value => fs.writeFileSync(path.join(store, 'batches', batch, 'add-' + randomUUID() + '.json'), JSON.stringify(value));
+    await work('1', '--parallel', '--max', '1', '--owner', '{"dispatch":"independent","maxRounds":1}');
+    batch = fs.readdirSync(store + '/batches')[0];
+    assert.deepEqual([state().status, child(1).status], ['finished', 'blocked']);
+    await ask({elsewhere:{'other/app#9':{state:'open'}}});
+    tell({watch:['other/app#9']});
+    // The other issue needs much longer than one look.
+    let looks = 0, line;
+    const world = setInterval(async () => {
+      try {
+        const row = state().watched?.rows[0];
+        looks = (await ask({})).log.filter(entry => entry.kind === 'watched').length;
+        if (row?.mark === 'open' && looks >= 3) await ask({elsewhere:{'other/app#9':{state:'closed', pulls:[{number:12, title:'Add it', body:'Refs #9', headRefName:'cx-workflow/9-add-it', baseRefName:'release/secret-customer', commit:sha}]}}});
+        if (row?.mark === 'done') { clearInterval(world); line = row.line; tell({watch:[]}); }
+      } catch { /* It is being written. */ }
+    }, 20);
+    await work('--resume', batch);
+    clearInterval(world);
+    check('a queue that had ended runs as long as a saved answer waits, and looks again', () => {
+      assert.ok(looks >= 3, looks + ' looks');
+      assert.equal(line, 'other/app#9: issue, closed as completed on 2027-01-01. Merged pull request: other/app#12 merged on 2027-01-01 (commit ' + sha + ')');
+      assert.deepEqual([state().status, state().watch], ['finished', []]);
+    });
+    const {id, brief, question} = child(1);
+    const answered = cx(['batch-control', batch, 'stopped', 'revise', id, '--brief-stdin', '--authorize', '--continue'],
+      JSON.stringify({...brief, decisions:[...brief.decisions, 'Question: ' + question.text + ' Answer of the owner: Go on. (Added by CX: ' + line + '.)']}));
+    assert.equal(answered.status, 0, answered.stderr);
+    await work('--resume', batch);
+    const {pulls, issues} = await ask({}), comments = await new Promise((resolve, reject) => http.get({socketPath:github + '/gh.sock', path:'/repos/sim/board/issues/1/comments?per_page=100'}, response => {
+      const parts = [];
+      response.on('data', part => parts.push(part));
+      response.on('end', () => resolve(JSON.parse(Buffer.concat(parts)).map(row => row.body)));
+    }).on('error', reject));
+    check('the workers know the answer, and nothing about another repository gets into a comment', () => {
+      assert.deepEqual([states(), issues[0].state], [{1:'merged'}, 'closed'], why());
+      assert.ok(child(1).brief.decisions.some(text => text.includes(sha)));
+      assert.equal(pulls[0].title, 'Add Item 1 After (another repository)');
+      const review = pulls[0].comments.join('\n'), all = [pulls[0].title, pulls[0].body, review, ...comments].join('\n');
+      assert.match(review, /The brief says: .*Answer of the owner: Go on\. \(Added by CX: \(another repository\): issue, closed as completed on 2027-01-01\. Merged pull request: \(another repository\) merged on 2027-01-01 \(commit \(a commit\)\)\.\)/);
+      assert.doesNotMatch(all, /other\/app|cccc|secret-customer/);
+      assert.match(comments.join('\n'), /Go on\./);
+    });
+    console.log(passed + ' queue checks passed; an answer that waits');
   } else if (MACHINES) {
     // While the first issue waits and another one is in the middle of a step, a new version of CX is installed.
     const move = setInterval(() => {
@@ -223,7 +269,21 @@ try {
     const lock = gitLock(1);
     // A request that nobody has read is no reason to stop the new version.
     fs.writeFileSync(path.join(store, 'batches', batch, 'add-' + randomUUID() + '.json'), JSON.stringify({move:'a'.repeat(16)}));
+    // An answer of the owner waits for an issue of this queue and for one in another repository. The queue looks, and does not end before that.
+    const tell = value => fs.writeFileSync(path.join(store, 'batches', batch, 'add-' + randomUUID() + '.json'), JSON.stringify(value)), sha = 'c'.repeat(40), seen = [];
+    await ask({elsewhere:{'other/app#9':{state:'open'}}});
+    tell({watch:['#1', 'other/app#9', 'not a name', '#1']});
+    const watch = setInterval(async () => {
+      try {
+        const {watched, plan:rows} = read(path.join(store, 'batches', batch, 'state.json')), marks = watched?.rows.map(row => row.mark).join();
+        if (!marks || seen.at(-1)?.marks === marks) return;
+        seen.push({marks, rows:watched.rows, left:rows.filter(row => row.outcome !== 'merged').length});
+        if (marks === 'done,open') setTimeout(() => ask({elsewhere:{'other/app#9':{state:'closed', pulls:[{number:12, title:'Add it', body:'Refs #9', headRefName:'cx-workflow/9-add-it', commit:sha}]}}}), 1500);
+        if (marks === 'done,done') { clearInterval(watch); tell({watch:[]}); }
+      } catch { /* It is being written. */ }
+    }, 20);
     await work('--resume', batch);
+    clearInterval(watch);
     const {log, issues} = await ask({}), one = child(1), order = log.filter(row => row.kind === 'merged').map(row => row.issue);
     check('a queue goes on while one issue has no machine, and finishes that one as well', () => assert.deepEqual(states(), Object.fromEntries(Object.keys(ISSUES).map(number => [number, 'merged'])), why()));
     check('a Git lock from between two steps stops nothing', () => assert.ok(!fs.existsSync(lock) && events(1).some(row => row.kind === 'git-lock-removed')));
@@ -231,6 +291,16 @@ try {
     check('it costs no correction, and no review for each merge of the others', () => {
       assert.deepEqual([one.corrections, one.question], [0, undefined]);
       assert.ok(issues.find(row => row.number === 1).turns.reviewer <= 2, JSON.stringify(issues[0]));
+    });
+    check('the queue finds out when everything is merged that a saved answer waits for, and only then ends', () => {
+      const {watch:left, watched, watchSecrets, status} = read(path.join(store, 'batches', batch, 'state.json'));
+      assert.deepEqual(seen.map(row => row.marks), ['open,open', 'done,open', 'done,done'], JSON.stringify(seen));
+      assert.match(seen[2].rows[0].line, /^sim\/board#1: issue, closed as completed on 2027-01-01\. Merged pull request: sim\/board#\d+ merged on 2027-01-01 into main \(commit [0-9a-f]{40}\)$/);
+      assert.equal(seen[2].rows[1].line, 'other/app#9: issue, closed as completed on 2027-01-01. Merged pull request: other/app#12 merged on 2027-01-01 (commit ' + sha + ')');
+      assert.deepEqual([left, watched, watchSecrets, status], [[], undefined, ['other/app#9', 'other/app#12', sha], 'finished']);  // What another repository says is never published.
+      // At most one look at each in two minutes of the queue, which are one second here
+      const at = log.filter(row => row.kind === 'watched' && row.name === 'other/app#9').map(row => row.at);
+      assert.ok(at.length > 2 && at.slice(1).every((time, i) => time - at[i] > 600), at.map(time => time - at[0]).join());
     });
     check('CX starts the checks again, each time once', () => {
       assert.equal(log.filter(row => row.kind === 'rerun').length, 2);

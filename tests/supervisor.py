@@ -2041,6 +2041,384 @@ class Decisions(Case):
             self.look()
         self.assertLess(len(world.log), 5, times)
 
+    # An answer that waits for other issues (#186)
+
+    def save_answer(self, *arguments, session=False, issue=1, older=False):
+        world = self.world
+        if not older:
+            world.batch.setdefault('watch', [])
+        world.write(world.batch_dir / 'state.json', world.batch)
+        with (mock.patch.object(supervisor, 'runner', return_value=world.cx), mock.patch.object(supervisor, 'ensure'), self.patched(), mock.patch.object(supervisor.time, 'time', side_effect=lambda: world.now), contextlib.redirect_stdout(io.StringIO()) as output):
+            self.store.write(f'{BATCH}.json', self.record)
+            supervisor.main(['supervise', str(self.data), 'cx', BATCH[:8], '--answer', str(issue), *arguments, *(['--from-session'] if session else [])])
+            self.record.clear()
+            self.record.update(self.store.read(f'{BATCH}.json'))
+        return output.getvalue().strip()
+
+    def saved_queue(self, **more):
+        world, asked = self.decided(1, 2)
+        self.asked = []
+        world.pending(2, 'skipped', dependencies=[1], unmerged=[1])  # What the queue writes as soon as the first one asks
+        world.ask(1, 'May it be finished without the measurement?', **more)
+        self.look()
+        return world, asked
+
+    def seen(self, *marks, at=None, names=('me/backend#62', '#85'), failed=None):
+        """What the queue has found out on GitHub."""
+        world = self.world
+        rows = [dict(asked=name, name=name, mark=mark, line=f'{name}: {mark} (commit {"ab" * 20})', pulls=[]) for name, mark in zip(names, marks)]
+        world.batch.update(watch=list(names), watched=dict(at=supervisor.stamp(at or world.now), rows=rows) if marks else None, watchFailed=failed)
+        world.write(world.batch_dir / 'state.json', world.batch)
+
+    def patched(self):
+        """The queue takes a request as the real one does: a new list deletes what was found so far."""
+        def take(run, record, value):
+            self.asked.append(value)
+            if 'watch' in value and 'watch' in self.world.batch and self.world.lock:
+                self.world.batch.update(watch=value['watch'], watched=None)
+                self.world.write(self.world.batch_dir / 'state.json', self.world.batch)
+        return mock.patch.object(supervisor, 'request', side_effect=take)
+
+    def answers(self):
+        return [row[2] for row in self.world.log if row[0] == 'answer']
+
+    def test_a_saved_answer_is_given_once_when_everything_is_merged(self):
+        world, asked = self.saved_queue()
+        before = len(world.log)
+        answered = len([row for row in world.log if row[0] == 'answer'])
+        world.ask(1, 'Accept it without the verdict?', onlyOwner=True)
+        self.look()
+        said = json.loads(self.save_answer('--after', 'me/backend#62,#85', '--text', 'Repeat the test on both merges.', '--question', '2', session=True))
+        self.assertEqual((said['issue'], said['question'], said['waitsFor'], said['saved'], 'note' in said), (1, '2', ['me/backend#62', '#85'], True, False))
+        self.assertEqual(self.asked, [dict(watch=['me/backend#62', '#85'])])
+        world.told.clear()
+        with self.patched():
+            self.look()
+            self.assertIn('has saved an answer for #1. CX gives it once, as soon as me/backend#62, #85 are merged and closed: "Repeat the test on both merges."', self.texts('saved an answer')[0])
+            world.told.clear()
+            self.seen('open', 'open')
+            self.look(30, 100)  # Two days
+            self.assertEqual((self.texts(), len([row for row in world.log if row[0] == 'answer'])), ([], answered))
+            self.assertIn('Has a saved answer and waits for me/backend#62 (open), #85 (open)', supervisor.show(self.report()))
+            self.seen('done', 'open')
+            self.look(1, 3)
+            self.assertEqual(len([row for row in world.log if row[0] == 'answer']), answered)
+            world.on.pop('answer')
+            self.seen('done', 'done')
+            self.look()
+            given = [row for row in world.log if row[0] == 'answer'][answered:]
+            self.assertEqual(len(given), 1)
+            self.assertRegex(given[0][2], r'^Repeat the test on both merges\. \(Added by CX, which looked on GitHub at \S+: me/backend#62: done \(commit (ab){20}\); #85: done')
+            self.look(1, 120)  # It was accepted, but the issue does not go on. The same answer does not help again, so the owner hears about it.
+            self.assertEqual(len([row for row in world.log if row[0] == 'answer']), answered + 1)
+            self.assertEqual(len(self.texts('The command was accepted, but nothing has moved')), 1)
+            world.told.clear()
+            world.work(1)
+            self.look(1, 2)
+            self.assertEqual((self.record['held'], self.texts()), ({}, []))
+            self.assertEqual(self.asked[-1], dict(watch=[]))  # Nobody waits for them any more.
+            # The next question is a new one.
+            world.ask(1, 'And now?', onlyOwner=True)
+            self.look(1, 2)
+            self.assertEqual(len([row for row in world.log if row[0] == 'answer']), answered + 1)
+        self.assertGreaterEqual(len(world.log), before)
+
+    def test_a_saved_answer_waits_if_something_is_not_as_expected(self):
+        for mark, words in (('dropped', 'me/backend#62: dropped'), ('hidden', 'me/backend#62: hidden'), ('unproven', 'me/backend#62: unproven')):
+            with self.subTest(mark):
+                world, _ = self.saved_queue(onlyOwner=True)
+                self.save_answer('--after', 'https://github.com/me/backend/issues/62 #85', '--text', 'Go on.')
+                world.told.clear()
+                with self.patched():
+                    self.seen(mark, 'done')
+                    self.look(1, 5)
+                    text, = self.texts('has a saved answer that waits')
+                    self.assertIn(words, text)
+                    self.assertIn('So CX does not give it by itself. Answer the question yourself if it is fine like this.', text)
+                    self.assertEqual(world.log, [])
+                    self.seen('open', 'done')  # It was opened again.
+                    self.look()
+                    self.seen('done', 'done')
+                    self.look()
+                    self.assertEqual([row[0] for row in world.log], ['answer'])
+
+    def test_a_saved_answer_needs_a_look_after_it_was_saved(self):
+        world, _ = self.saved_queue(onlyOwner=True)
+        self.seen('done', 'done', at=world.now - 3600)
+        self.save_answer('--after', 'me/backend#62,#85', '--text', 'Go on.')
+        with self.patched():
+            self.seen('done', 'done', at=world.now - 60)
+            self.look(1, 3)
+            self.assertEqual(world.log, [])
+            world.told.clear()
+            self.seen('done', 'open', failed=dict(since=supervisor.stamp(world.now - 600), error='GitHub did not answer'))
+            self.look()
+            self.assertEqual(self.texts(), [])  # That can pass.
+            self.seen('done', 'open', failed=dict(since=supervisor.stamp(world.now - 7200), error='GitHub did not answer'))
+            self.look(1, 5)
+            self.assertEqual((len(self.texts('CX cannot look since')), world.log), (1, []))
+            self.seen('done', 'done')
+            self.look()
+            self.assertEqual([row[0] for row in world.log], ['answer'])
+
+    def test_a_saved_answer_belongs_to_one_question(self):
+        world, _ = self.saved_queue(onlyOwner=True)
+        self.save_answer('--after', '#85', '--text', 'Only for this one.')
+        world.told.clear()
+        with self.patched():
+            world.ask(1, 'Something else?', onlyOwner=True)
+            self.seen('done', names=('#85',))
+            self.look(1, 3)
+        self.assertEqual((world.log, self.record['held']), ([], {}))
+        text, = self.texts('has not given the saved answer')
+        self.assertIn('#1 asks something else now, or its brief was changed. So CX has not given the saved answer "Only for this one.". The question now: Something else?', text)
+        # The same question after a change of its brief.
+        self.save_answer('--after', '#85', '--text', 'With the old checks.')
+        world.told.clear()
+        with self.patched():
+            world.states[1]['revision'] += 1
+            world.set(1, 'blocked', 'blocked', error=world.states[1].get('error'), question=world.states[1].get('question'), escalation=world.states[1].get('escalation'))
+            self.look(1, 3)
+        self.assertEqual((world.log, self.record['held'], len(self.texts('has not given the saved answer "With the old checks."'))), ([], {}, 1))
+
+    def test_a_saved_answer_survives_a_crash_and_a_queue_that_ended(self):
+        world, _ = self.saved_queue(onlyOwner=True)
+        self.save_answer('--after', '#85', '--text', 'Go on.')
+        with self.patched():
+            world.live(False, 'finished')  # For example for an update. Only a queue that runs can look.
+            self.look(1, 2)
+            self.assertIn('issues', [row[0] for row in world.log])
+            world.live(True)
+            world.log.clear()
+            self.seen('done', names=('#85',))
+            world.refuse['answer'] = KeyboardInterrupt()  # CX is killed while it gives the answer.
+            with self.assertRaises(KeyboardInterrupt):
+                self.look()
+            world.refuse.clear()
+            self.record.clear()
+            self.record.update(self.store.read(f'{BATCH}.json'))
+            self.again()
+            world.log.clear()
+            self.look(1, 30)
+            self.assertEqual(len(self.answers()), 1)
+            self.assertIn('#85: done (commit', self.answers()[0])
+            self.assertEqual(self.texts('nothing has moved'), [])
+            world.work(1)
+            self.look(1, 2)
+            self.assertEqual((self.record['held'], self.world.batch['watch']), ({}, []))
+
+    def test_a_saved_answer_arrives_after_a_long_failure(self):
+        world, _ = self.saved_queue(onlyOwner=True)
+        self.save_answer('--after', '#85', '--text', 'Go on.')
+        world.told.clear()
+        with self.patched():
+            self.seen('done', names=('#85',))
+            world.refuse['answer'] = supervisor.Problem('Docker does not answer')
+            self.look(1, 300)
+            self.assertEqual(len(self.texts('CX could not give the answer "Go on.')), 1)  # Told once, and tried again and again.
+            self.assertGreater(len(self.answers()), 3)
+            world.refuse.clear()
+            world.log.clear()
+            self.look(1, 250)
+            self.assertEqual(len(self.answers()), 1)
+
+    def test_a_saved_answer_belongs_to_one_workflow(self):
+        world, _ = self.saved_queue(onlyOwner=True)
+        self.save_answer('--after', '#85', '--text', 'Yes, drop it.')
+        world.states.pop(1)
+        world.generation[1] += 1  # The issue was started over. Its first question has the same number.
+        world.work(1)
+        world.ask(1, 'May the login go without a test?', onlyOwner=True)
+        with self.patched():
+            self.seen('done', names=('#85',))
+            self.look(1, 5)
+        self.assertEqual((self.answers(), self.record['held']), ([], {}))
+
+    def test_an_earlier_answer_does_not_replace_the_saved_one(self):
+        world, _ = self.saved_queue(onlyOwner=True)
+        question, = [incident for incident in self.record['incidents'] if incident['kind'] == 'question']
+        question['answer'] = dict(text='Do it now.', authority=supervisor.BY_ASSISTANT, files=None, tries=1, at=world.now + 60)
+        self.save_answer('--after', '#85', '--text', 'Only after the merge.')
+        with self.patched():
+            self.seen('open', names=('#85',))
+            self.look(1, 30)
+            self.assertEqual(self.answers(), [])
+            self.save_answer('--after', '#90', '--text', 'Only after the other one.')
+            self.seen('done', 'open', names=('#85', '#90'))
+            self.look(1, 30)
+            self.assertEqual(self.answers(), [])
+            self.seen('done', names=('#90',))
+            self.look()
+            self.assertRegex(self.answers()[0], '^Only after the other one')
+            # It was accepted, and the issue has not gone on yet.
+            for arguments, words in ((('--after', '#85', '--text', 'x'), 'has just given an answer'), (('--withdraw',), 'no saved answer that still waits')):
+                with self.assertRaisesRegex(supervisor.Problem, words):
+                    self.save_answer(*arguments)
+
+    def test_a_name_with_sk_in_a_word(self):
+        world, _ = self.saved_queue(onlyOwner=True)
+        name = 'me/task-scheduler#12'
+        self.save_answer('--after', name, '--text', 'Go on with risk-analysis-tools.')
+        with self.patched():
+            self.seen('done', names=(name,))
+            self.look()
+        self.assertIn('Go on with risk-analysis-tools. (Added by CX', self.answers()[0])
+        self.assertIn(name, self.answers()[0])
+        self.assertEqual(supervisor.display_text('key=sk-abcdefgh1234 and \\nsk-abcdefgh1234', 200), 'key=[REDACTED] and \\n[REDACTED]')
+        key = 'sk-proj-' + 'aB3_' * 12
+        for text in (f'Use this key\n{key}', f'a\t{key}', f'\x1b[0m{key}', f'token%3D{key}', f'"line\\t{key}"', key):
+            self.assertNotIn('aB3', supervisor.display_text(text, 500), text)
+        with self.assertRaisesRegex(supervisor.Problem, 'takes a part of the name'):
+            self.save_answer('--after', 'me/sk-abcdefgh1234#5', '--text', 'x')
+
+    def test_two_that_wait_for_each_other(self):
+        world, _ = self.saved_queue(onlyOwner=True)
+        with self.assertRaisesRegex(supervisor.Problem, '#2 itself waits for #1, so neither'):
+            self.save_answer('--after', '#2', '--text', 'x')  # It depends on #1.
+        world.work(2)
+        world.ask(2, 'And this one?', onlyOwner=True)
+        self.look()
+        self.save_answer('--after', 'o/r#2', '--text', 'x')
+        with self.assertRaisesRegex(supervisor.Problem, '#1 itself waits for #2, so neither'):
+            self.save_answer('--after', '#1', '--text', 'x', issue=2)
+
+    def test_what_it_waits_for_stands_still_in_this_queue(self):
+        world, _ = self.saved_queue(onlyOwner=True)
+        world.plan(2, 'pending', dependencies=[], unmerged=[])
+        world.work(2)
+        self.save_answer('--after', '#2', '--text', 'Go on.')
+        world.told.clear()
+        with self.patched():
+            self.seen('open', names=('#2',))
+            self.look(1, 60)
+            self.assertEqual(self.texts('Nothing moves'), [])  # It is being worked on.
+            world.set(2, 'cancelled', 'cancelled')
+            self.look(1, 30)
+            text, = self.texts('Nothing moves')
+            self.assertIn('#1 has a saved answer that waits for #2. But #2 is cancelled', text)
+
+            # Cancelled before the answer is saved, when CX has already said that nothing moves
+            world.told.clear()
+            self.assertIn('#2 is cancelled in this queue.', self.save_answer('--after', '#2', '--text', 'Go on then.'))
+            self.seen('open', names=('#2',))
+            self.look(1, 30)
+            self.assertEqual(len(self.texts('#1 has a saved answer that waits for #2. But #2 is cancelled')), 1)
+
+    def test_what_it_waits_for_was_the_last_that_worked(self):
+        world, _ = self.saved_queue(onlyOwner=True)
+        world.plan(2, 'pending', dependencies=[], unmerged=[])
+        world.work(2)
+        self.save_answer('--after', '#2', '--text', 'Go on.')
+        world.told.clear()
+        with self.patched():
+            self.seen('open', names=('#2',))
+            self.look(1, 3)
+            world.done(2)  # The queue has looked a moment before.
+            self.look(1, 3)
+            self.assertEqual((self.texts(), self.answers()), ([], []))
+            self.seen('done', names=('#2',))
+            self.look()
+            self.assertEqual((self.texts(), len(self.answers())), ([], 1))
+
+    def test_a_saved_answer_can_be_taken_back_while_nobody_gets_it(self):
+        for failure, words in ((supervisor.Problem('busy'), 'an earlier try can still have arrived'), (supervisor.Unknown('No answer in time'), 'an earlier try can still have arrived')):
+            with self.subTest(str(failure)):
+                world, _ = self.saved_queue(onlyOwner=True)
+                self.save_answer('--after', '#85', '--text', 'Go on.')
+                with self.patched():
+                    self.seen('done', names=('#85',))
+                    world.refuse['answer'] = failure
+                    self.look(1, 90)
+                    self.assertIn(words, self.save_answer('--withdraw'))
+                    world.refuse.clear()
+                    world.log.clear()
+                    self.look(1, 60 * 8)
+                    self.assertEqual(self.answers(), [])
+                    self.save_answer('--after', '#85', '--text', 'The other one.')
+                    self.seen('done', names=('#85',))
+                    self.look()
+                    self.assertRegex(self.answers()[0], '^The other one')
+
+    def test_the_morning_summary_and_saved_answers(self):
+        world, _ = self.saved_queue(onlyOwner=True)
+        self.record['policy']['summary'] = True
+        self.save_answer('--after', '#85', '--text', 'Go on.')
+        with self.patched():
+            self.seen('open', names=('#85',))
+            self.look(60, 25)
+            self.assertNotIn('you:', self.texts('nothing finished')[0])
+            self.seen('dropped', names=('#85',))
+            self.look(60, 24)
+            self.assertIn(' you: #1 asks:', self.texts('nothing finished')[-1])
+
+    def test_an_older_queue_cannot_look(self):
+        world, _ = self.saved_queue(onlyOwner=True)
+        said = json.loads(self.save_answer('--after', '#85', '--text', 'Go on.', older=True))
+        self.assertIn('This queue still runs with an older CX version.', said['note'])
+        world.told.clear()
+        with self.patched():
+            self.look(1, 10)
+            self.assertEqual(self.texts(), [])
+            self.look(1, 60 * 24)
+            text, = [text for text in self.texts('has a saved answer that waits')][:1]
+            self.assertIn('That version cannot look for them. To move the queue, run cx workflows supervise', text)
+            self.asked.clear()
+            world.batch['watch'] = []  # It has moved.
+            world.write(world.batch_dir / 'state.json', world.batch)
+            self.look(1, 2)
+            self.assertEqual((self.asked, world.batch['watch']), ([dict(watch=['#85'])], ['#85']))
+
+    def test_a_queue_that_does_not_run_is_told_once(self):
+        world, _ = self.saved_queue(onlyOwner=True)
+        self.save_answer('--after', '#85', '--text', 'Go on.')
+        self.record['policy']['resume'] = False
+        world.live(False, 'finished')
+        self.asked.clear()
+        with self.patched():
+            self.look(1, 200)
+            self.assertEqual(self.asked, [])  # The request from before is still there.
+            # GitHub fails now and then, while the other issue is known to be given up. That is one message.
+            world.live(True)
+            world.told.clear()
+            for number in range(8):
+                self.seen('dropped', names=('#85',), failed=dict(since=supervisor.stamp(world.now - 7200), error='GitHub did not answer') if number % 2 else None)
+                self.look(1, 2)
+            self.assertEqual(len(self.texts('#85: dropped')), 1)
+
+    def test_a_request_that_fails_stops_nobody_else(self):
+        world, _ = self.saved_queue(onlyOwner=True)
+        self.save_answer('--after', '#85', '--text', 'Go on.')
+        self.seen()
+        world.batch['watch'] = []
+        world.work(2)
+        world.ask(2, 'May I?', onlyOwner=True)
+        world.told.clear()
+        self.record['watchAsked'] = 0
+        with mock.patch.object(supervisor, 'request', side_effect=supervisor.Problem('No space left')):
+            self.look(1, 5)
+        self.assertEqual(len(self.texts('#2 asks: May I?')), 1)
+        self.assertEqual(self.record['clocks']['failures'], 0)
+
+    def test_what_cannot_be_saved(self):
+        world, _ = self.saved_queue(onlyOwner=True)
+        good = ('--after', '#85', '--text', 'Go on.')
+        for given, words in ((('--text', 'x'), 'Say with --after'), (('--after', '#85'), 'Give the answer'), (('--after', 'all', '--text', 'x'), 'Use --after with issues'), (('--after', '#1', '--text', 'x'), 'cannot wait for itself'),
+                             (('--after', 'o/r#1', '--text', 'x'), 'cannot wait for itself'), (('--after', '#85', '--text', 'password: hunter2hunter2'), 'looks like a token'), (('--after', '#85', '--text', ' '), 'Give an answer with'),
+                             ((*good, '--question', '7'), 'asks something else now'), (('--withdraw',), 'no saved answer'), ((*good, '--max-active', '3'), 'without --max-active'), ((*good, '--limits', 'marathon'), 'without --limits'), (('--withdraw', '--stop'), 'without --stop'), ((*good, '--', '--no-merge'), 'without options after --'), (('--after', ' '.join(f'#{number}' for number in range(50, 71)), '--text', 'x'), 'at most 20')):
+            with self.subTest(given), self.assertRaisesRegex(supervisor.Problem, words):
+                self.save_answer(*given)
+        self.assertEqual(self.asked, [])
+        self.save_answer(*good)
+        self.assertIn('is withdrawn. Its question is open again.', self.save_answer('--withdraw'))
+        world.told.clear()
+        with self.patched():
+            self.look(1, 2)
+        self.assertEqual((self.record['held'], len(self.texts('asks:'))), ({}, 1))
+        world.work(1)
+        self.look()
+        with self.assertRaisesRegex(supervisor.Problem, 'has no open question'):
+            self.save_answer(*good)
+
     def test_files_that_the_owner_has_approved_by_name(self):
         """The real case: the rules of a queue approved a file in words, and CX still stopped there, because words approve no files."""
         def rule(text):

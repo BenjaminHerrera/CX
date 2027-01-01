@@ -113,6 +113,9 @@ issue and `nextStart` of a batch in `supervision-status --json` say when. If the
 `supervise ID --retry NN`. The computer then checks the container of the worker, which a session
 cannot do. Never recover an issue of a supervised queue with `cx-workflow recover` in a session,
 and never end processes of a worker yourself.
+If the owner has decided, but other issues have to be merged first, save the answer with
+`supervise ID --answer 38 --text-file FILE --after OWNER/REPO#62,#85`. CX gives it once when each of them is closed by a merged pull request, adds the
+commits, and needs no session, timer or watch of yours. `--withdraw` takes it back. Save only what the owner has decided.
 If the start fails, the message names what is wrong with each issue. Solve what you can and
 try again. If it still fails, do not start the issues in another way. Give the owner the
 message. They can run the same command as `cx workflows` on their computer.

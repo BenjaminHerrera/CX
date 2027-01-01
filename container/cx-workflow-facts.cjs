@@ -63,6 +63,47 @@ async function lookUp(execute, rows, {signal, now = () => new Date()} = {}) {
   return {at:now().toISOString().slice(0, 16) + 'Z', states:rows.map((row, i) => words(row, found[i])), secret:[...new Set(rows.flatMap((row, i) => secrets(row, found[i])))]};
 }
 
+// Whether an issue that an answer waits for is really done: closed as completed, and a merged pull request belongs to it. GitHub has closed
+// it with that one or links the two, or it is one of CX, or it was merged into the default branch right before the issue was closed.
+// Each name gets a request of its own, because the texts of many pull requests can be long.
+const TEXT = PULL + ' title body headRefName';
+const EVIDENCE = 'query($o:String!,$n:String!,$k:Int!){repository(owner:$o,name:$n){defaultBranchRef{name} issueOrPullRequest(number:$k){__typename ' +
+  `... on Issue{state stateReason closedAt closed:timelineItems(last:1,itemTypes:[CLOSED_EVENT]){nodes{... on ClosedEvent{closer{__typename ... on PullRequest{${TEXT}}}}}} ` +
+  `linked:closedByPullRequestsReferences(last:5,includeClosedPrs:true){nodes{${TEXT}}} ` +
+  `named:timelineItems(last:25,itemTypes:[CROSS_REFERENCED_EVENT]){nodes{... on CrossReferencedEvent{source{__typename ... on PullRequest{${TEXT}}}}}}} ` +
+  `... on PullRequest{state closedAt ${PULL}}}}}`;
+// A revert, or "this does not yet fix #20", names the issue as well. Other words in front of "fixes #20" say nothing about it.
+const CLOSING = '(?:fix(?:e[sd]|ing)?|clos(?:e[sd]?|ing)|resolv(?:e[sd]?|ing))\\s*:?\\s+(?:[\\w.-]+\\/[\\w.-]+)?(?:#|https:\\/\\/github\\.com\\/[\\w.-]+\\/[\\w.-]+\\/issues\\/)';
+const denies = (pull, number) => new RegExp(`(?:\\b(?:not|never|cannot|without)|n['’]t)(?:\\s+(?:yet|fully|completely|entirely|really|actually|itself|automatically|even|necessarily|by|on|its|own))*\\s+${CLOSING}${number}\\b`, 'i').test((pull.title || '') + '\n' + (pull.body || ''));
+// Taking something back can be the solution. Then the text says so in a line of its own.
+const reverts = (pull, number) => (/^\s*revert\b/i.test(pull.title || '') || /^\s*reverts\b/im.test(pull.body || '')) &&
+  !new RegExp('\\b' + CLOSING + number + '\\b', 'i').test((pull.body || '').replace(/^\s*reverts\b.*$/gim, ''));
+async function lookAt(execute, {repository, number, own = false}, {signal, issuesOf = () => new Set()} = {}) {
+  const [o, n] = repository.split('/'), name = repository + '#' + number, home = repository.toLowerCase() + '#';
+  const result = await execute(['gh', 'api', 'graphql', '--include', '--input', '-'], {githubRead:true, keepErrors:true, timeout:30000, signal, input:JSON.stringify({query:EVIDENCE, variables:{o, n, k:number}})});
+  const [, text = result.out] = /^HTTP\/[\s\S]*?\r?\n\r?\n([\s\S]*)$/.exec(result.out) || [];
+  let answer;
+  try { answer = JSON.parse(text); } catch { throw Error('GitHub did not answer'); }
+  if (!answer?.data || answer.errors?.some(error => error.type !== 'NOT_FOUND' && error.type !== 'FORBIDDEN')) throw Error('GitHub did not answer');
+  const found = answer.data.repository?.issueOrPullRequest, main = answer.data.repository?.defaultBranchRef?.name;
+  const told = (mark, line, pulls = []) => ({name, mark, line:name + ': ' + line, pulls});
+  // The name of a branch in another repository can say something that is not public.
+  const made = pull => merge(own && pullName(pull)?.toLowerCase().startsWith(home) ? pull : {...pull, baseRefName:null}), proof = pulls => pulls.map(pull => ({name:pullName(pull), commit:pull.mergeCommit?.oid || null}));
+  if (!found) return told('hidden', 'CX cannot read it. It does not exist, or the login of this queue has no access');
+  if (found.__typename === 'PullRequest')
+    return found.merged ? told('done', 'pull request, ' + made(found), proof([found])) : found.state === 'OPEN' ? told('open', 'pull request, open') : told('dropped', 'pull request, closed without a merge' + day(found.closedAt));
+  if (found.state !== 'CLOSED') return told('open', 'issue, open');
+  if (['NOT_PLANNED', 'DUPLICATE'].includes(found.stateReason)) return told('dropped', 'issue, closed as ' + (found.stateReason === 'DUPLICATE' ? 'a duplicate' : 'not planned') + day(found.closedAt));
+  const closer = found.closed?.nodes?.at(-1)?.closer, before = pull => Date.parse(found.closedAt) - Date.parse(pull.mergedAt);  // It can be a moment after the closing.
+  const good = pull => pull?.merged && pullName(pull) && !reverts(pull, number) && before(pull) >= -60000;
+  const names = pull => pullName(pull).toLowerCase().startsWith(home) && issuesOf({...pull, headRefName:/^cx-workflow\//.test(pull.headRefName || '') ? pull.headRefName : ''}, repository).has(number);
+  const belongs = pull => names(pull) && (/^cx-workflow\//.test(pull.headRefName || '') || !denies(pull, number) && !!main && pull.baseRefName === main && before(pull) <= 3600000);
+  const pulls = new Map([...(closer?.__typename === 'PullRequest' ? [closer] : []), ...(found.linked?.nodes || [])].filter(pull => good(pull) && !denies(pull, number))
+    .concat((found.named?.nodes || []).map(node => node?.source).filter(pull => pull?.__typename === 'PullRequest' && good(pull) && belongs(pull))).map(pull => [pullName(pull), pull]));
+  const head = 'issue, closed as completed' + day(found.closedAt), last = [...pulls.values()].sort((a, b) => Date.parse(a.mergedAt) - Date.parse(b.mergedAt)).slice(-3);
+  return last.length ? told('done', head + '. Merged pull request: ' + last.map(pull => pullName(pull) + ' ' + made(pull)).join('; '), proof(last)) : told('unproven', head + ', but CX finds no merged pull request that belongs to it');
+}
+
 // What GitHub only says about another repository, which can be private: its commits, and the pull requests in it. This helps to
 // plan and to decide, but it does not belong into a public comment. What the issue itself names stays.
 function secrets({repository, own}, found) {
@@ -80,7 +121,7 @@ function hide(text, secret = [], open = '') {
   return String(text).replace(/(?<![0-9a-z])[0-9a-f]{7,40}(?![0-9a-z])/gi, found => {
     const commit = commits.find(value => value.startsWith(found.toLowerCase()));
     return commit && ![...told].some(value => commit.startsWith(value)) ? '(a commit)' : found;
-  }).replace(LINKED, (found, name, number) => names.has((name + '#' + number).toLowerCase()) ? '(a pull request)' : found);
+  }).replace(LINKED, (found, name, number) => names.has((name + '#' + number).toLowerCase()) ? '(another repository)' : found);
 }
 // The same for each text in a brief
 function hideIn(value, secret, open) {
@@ -90,4 +131,4 @@ function hideIn(value, secret, open) {
   return value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, hideIn(item, secret, open)])) : value;
 }
 
-module.exports = {references, lookUp, hide, hideIn, MOST};
+module.exports = {references, lookUp, lookAt, hide, hideIn, MOST};

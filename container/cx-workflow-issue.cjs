@@ -1062,4 +1062,4 @@ function batchComment(batch, row) {
   ].filter(Boolean).join('\n\n');
 }
 
-module.exports = {tierFor, limitsFor, placeCommits, issueChecks, neededCommits, pullsOf, testCommands, repositoryRoot, dependenciesOf, blockersOf, localChecks, discoverJobs, validateApprovals, schedule, dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};
+module.exports = {issuesOfPull, tierFor, limitsFor, placeCommits, issueChecks, neededCommits, pullsOf, testCommands, repositoryRoot, dependenciesOf, blockersOf, localChecks, discoverJobs, validateApprovals, schedule, dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};

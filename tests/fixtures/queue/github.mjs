@@ -127,6 +127,7 @@ function control(request) {
     const issue = issues.get(request.issue), n = issue.turns[request.turn] = (issue.turns[request.turn] || 0) + 1, plan = issue.does?.[request.turn];
     return {does:typeof plan === 'string' ? plan : plan?.[n - 1]};
   }
+  if (request.elsewhere) { Object.assign(world.elsewhere ||= {}, request.elsewhere); return {}; }
   if (request.close) { issues.get(request.close).state = 'closed'; return {}; }
   if (request.owner) {
     const row = [...pulls.values()].find(row => issueOf(row.ref) === request.issue && row.state === 'open');
@@ -148,6 +149,15 @@ http.createServer((request, response) => {
       if (refusal) { refusal.used = true; note('refused', {path:url.pathname, status:refusal.status}); }
       if (url.pathname === '/__world') answer = {status:200, body:control(body)};
       else if (refusal && !refusal.done) answer = {status:refusal.status, body:{message:'Refused by the test'}};
+      // What a saved answer waits for: one issue, with the text of the pull requests that name it
+      else if (url.pathname === '/graphql' && 'k' in body.variables) {
+        const {o, n, k} = body.variables, own = o + '/' + n === REPO, row = own ? issues.get(k) : world.elsewhere?.[o + '/' + n + '#' + k], at = '2027-01-01T00:00:00Z';
+        const merged = own ? [...pulls.values()].filter(pull => pull.merged && issueOf(pull.ref) === k).map(pull => ({number:pull.number, title:pull.title, body:pull.body, headRefName:pull.ref, commit:pull.merged})) : row?.pulls || [];
+        const named = merged.map(({commit, ...pull}) => ({source:{__typename:'PullRequest', merged:true, mergedAt:at, baseRefName:pull.baseRefName || 'main', mergeCommit:{oid:commit}, repository:{nameWithOwner:o + '/' + n}, ...pull}}));
+        note('watched', {name:o + '/' + n + '#' + k, at:Date.now()});
+        answer = {status:200, body:{data:{repository:row ? {defaultBranchRef:{name:'main'}, issueOrPullRequest:{__typename:'Issue', state:row.state.toUpperCase(), stateReason:row.state === 'closed' ? 'COMPLETED' : null, closedAt:row.state === 'closed' ? at : null,
+          closed:{nodes:[{closer:null}]}, named:{nodes:named}}} : null}, ...(!row && {errors:[{type:'NOT_FOUND'}]})}};
+      }
       else if (url.pathname === '/graphql' && body.query.includes('issueOrPullRequest')) {
         const {variables} = body, data = {};
         for (let i = 0; 'k' + i in variables; i++) {
