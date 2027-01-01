@@ -757,15 +757,6 @@ NEEDS_BRIEF = re.compile('Approve sensitive paths |Correction round limit reache
 OWNER_ACTS = re.compile('was closed on GitHub without a merge|was merged on GitHub without the last work of CX|closes another issue on GitHub|has a merge queue, which CX does not use')
 
 
-def hide_states(text, looked):
-    """As `hide` in cx-workflow-facts.cjs: what only GitHub says about another repository does not belong into a public comment."""
-    lines = [line for line in (looked or {}).get('states') or [] if not line.startswith('#')]
-    named, said = {line.partition(':')[0].lower() for line in lines}, ' '.join(line.partition(':')[2] for line in lines)
-    commits, pulls = re.findall(r'\b[0-9a-f]{40}\b', said), {name.lower() for name in re.findall(r'[\w-]+/[\w.-]+#\d+', said)} - named
-    text = re.sub(r'(?i)\b[0-9a-f]{7,40}\b', lambda found: '(a commit)' if any(commit.startswith(found[0].lower()) for commit in commits) else found[0], text)
-    return re.sub(r'(?:https://github\.com/)?([\w-]+/[\w.-]+)(?:#|/(?:pull|issues)/)(\d+)\b', lambda found: '(a pull request)' if f'{found[1]}#{found[2]}'.lower() in pulls else found[0], text)
-
-
 def open_question(state):
     """The question that stops a workflow, in full, with an identity of its own."""
     if state.get('status') != 'blocked' or type(state.get('revision')) is not int:

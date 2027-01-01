@@ -2006,17 +2006,6 @@ class Decisions(Case):
         self.assertRegex(texts[-1], r'"ANSWER [0-9a-f]{6}: " and your decision')
         self.assertIn('me/other#0: issue', texts[-1])
 
-    def test_a_decision_does_not_publish_what_only_github_knows(self):
-        commit = 'ab' * 20
-        states = dict(at='2027-01-01T06:36Z', states=[f'me/private#20: issue, closed as completed on 2026-12-31 by pull request me/private#49, which was merged on 2026-12-31 into main (commit {commit})',
-                                                      f'#7: issue, closed as completed by pull request #8, which was merged (commit {"cd" * 20})'])
-        world, asked = self.decided(1)
-        world.decision = lambda values: dict(ok=True, state='answered', text=re.search(r'ANSWER [0-9a-f]{6}: ', values['text'])[0]
-                                             + f'Yes. me/private#20 was closed by me/private#49 (https://github.com/me/private/pull/49) with {commit[:9]}, and #7 by #8 with {"cd" * 5}.')
-        world.set(1, 'blocked', 'blocked', questions=1, question=dict(number=1, text='Are both closed?', states=states))
-        self.look(1, 2)
-        self.assertEqual(world.log[0][2], f'Yes. me/private#20 was closed by (a pull request) ((a pull request)) with (a commit), and #7 by #8 with {"cd" * 5}.')
-
     def test_what_the_owner_has_already_written(self):
         """The real case (#174): the rule of an issue and the guidance answered the question, and it still went to the owner."""
         rule, guidance = 'Verify the three merges in the read-only checkout.', 'Do not do any of these:\n\n- Leave out the test in the lab\n- Use a second lab\n\nAn independent CX review and the checks are enough.'
@@ -3059,7 +3048,10 @@ class Records(Case):
         # Right after an update, the batch can still be an older one. It does not say that it has taken the number.
         del answers['rounds']
         with self.assertRaisesRegex(supervisor.Problem, 'older CX version, which cannot change the number of correction rounds. It has taken the other limits'):
-            cx('--limits', 'marathon', '--max-rounds', 'tier')
+            cx('--limits', 'marathon', '--max-rounds', 'tier', '--from-session')
+        notice = self.store.read(f'{BATCH}.json')['incidents'][-1]['notice']['text']  # The owner hears what was changed all the same.
+        self.assertIn('Marathon limits', notice)
+        self.assertNotIn('rounds', notice)
         answers = dict(error='Unknown limits')
         with self.assertRaisesRegex(supervisor.Problem, 'older CX version, which cannot change the limits in this way'):
             cx('--max-rounds', '60')

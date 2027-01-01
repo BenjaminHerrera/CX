@@ -1886,7 +1886,12 @@ await test('another tier keeps approvals and continues only what stopped at a li
  const noted=put(make({correctionRounds:10},{status:'paused',preset:plan(10,'preset')}));
  assert.equal(changeTier(noted,'standard',undefined,{rounds:10,roundsMark:9}),'nothing to change');assert.equal(read(noted).chosenRounds,9);
  // At such a number, a new brief with the same number helps nobody.
- assert.match(workflow.limitMessage({...make({correctionRounds:100}),corrections:60,rounds:60}),/^Correction round limit reached \(60 used, limit 60\)\. This number was set for the queue\. Allow more with cx workflows supervise QUEUE --max-rounds N/);
+ assert.match(workflow.limitMessage({...make({correctionRounds:100}),corrections:60,rounds:60}),/^Correction round limit reached \(60 used, limit 60\)\. Allow up to 100 with cx workflows supervise QUEUE --max-rounds N or finish manually\?$/);
+ assert.match(workflow.limitMessage({...make({correctionRounds:100,tier:'marathon'}),corrections:60,rounds:60}),/--max-rounds N \(or tier\) or finish/);
+ assert.match(workflow.limitMessage({...make({correctionRounds:100}),corrections:100,rounds:100}),/Review and finish the remaining work manually\?$/);
+ // The same for a tier that the issue has already.
+ const tiered=put(make({correctionRounds:10},{status:'paused',tier:'extended',preset:plan(10,'preset')}));
+ assert.equal(changeTier(tiered,'extended','extended 3'),'nothing to change');assert.equal(read(tiered).chosenTier,'extended 3');
  assert.deepEqual(workflow.choiceFor({shared:[],rounds:{value:5,mark:1}},7),{rounds:5,roundsMark:1});
  // Words alone are never a limit in a question of this version.
  const forged=blocked('Correction round limit reached (10 used, limit 10).',{corrections:10});workflow.save(forged);

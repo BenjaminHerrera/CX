@@ -463,7 +463,7 @@ files [in Discord](DISCORD.md#follow-issue-workflows). To avoid the stop, approv
 
 **What CX looks up itself:** the state of the issues and pull requests that an issue or a question names, the first 20, also in
 other repositories that the login of the queue can read. So nobody has to ask whether something is closed or merged. These
-states only go to the assistants. CX removes commits and pull requests that it only knows from there, before it publishes what they write.
+states only go to the assistants. Before CX posts the plan of an issue, it removes commits and pull requests of other repositories that the issue does not name itself.
 
 **What you hear in Discord:** a message for each finished issue, one when the whole queue has
 ended, and one when something needs you. Questions and interruptions that CX handles itself

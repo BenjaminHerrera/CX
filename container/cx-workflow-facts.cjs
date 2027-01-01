@@ -1,6 +1,7 @@
 // What GitHub says about the issues and pull requests that somebody names. The engine has a login for this, and
 // the assistants that plan and decide get the result instead of a token.
 const REFERENCE = /(?<![\w/.#-])(?:https:\/\/github\.com\/([\w-]+\/[\w.-]+)\/(?:issues|pull)\/|([\w-]+\/[\w.-]+)?#)([1-9][0-9]{0,8})\b/g;
+const LINKED = /(?:https:\/\/github\.com\/)?(?<![\w.-])([\w-]+\/[\w.-]+)(?:#|\/(?:pull|issues)\/)(\d+)\b/gi;
 const MOST = 20;
 
 function references(texts, repository, except = []) {
@@ -46,7 +47,7 @@ function words({repository, number, own}, found) {
   if (closer?.__typename === 'Commit' && commit(closer.oid)) return head + ' by ' + commit(closer.oid);
   // CX itself merges first and closes the issue afterwards. Then GitHub names no reason, but the pull request names the issue.
   const pulls = (found.named?.nodes || []).map(node => node?.source).filter(pull => pull?.__typename === 'PullRequest' && pull.merged && pullName(pull)?.toLowerCase().startsWith(repository.toLowerCase() + '#'));
-  return head + '. GitHub names no pull request that closed it' + (pulls.length ? '. Merged pull requests that name it: ' + pulls.slice(-2).map(pull => '#' + pull.number + ' ' + merge(pull)).join('; ') : '');
+  return head + '. GitHub names no pull request that closed it' + (pulls.length ? '. Merged pull requests that name it: ' + pulls.slice(-2).map(pull => (own ? '#' + pull.number : pullName(pull)) + ' ' + merge(pull)).join('; ') : '');
 }
 
 async function lookUp(execute, rows, {signal, now = () => new Date()} = {}) {
@@ -58,17 +59,35 @@ async function lookUp(execute, rows, {signal, now = () => new Date()} = {}) {
   const [, text = result.out] = /^HTTP\/[\s\S]*?\r?\n\r?\n([\s\S]*)$/.exec(result.out) || [];
   const answer = JSON.parse(text);
   if (!answer?.data || answer.errors?.some(error => error.type !== 'NOT_FOUND' && error.type !== 'FORBIDDEN')) throw Error('GitHub did not answer');
-  return {at:now().toISOString().slice(0, 16) + 'Z', states:rows.map((row, i) => words(row, answer.data['r' + i]?.issueOrPullRequest))};
+  const found = rows.map((row, i) => answer.data['r' + i]?.issueOrPullRequest);
+  return {at:now().toISOString().slice(0, 16) + 'Z', states:rows.map((row, i) => words(row, found[i])), secret:[...new Set(rows.flatMap((row, i) => secrets(row, found[i])))]};
 }
 
-// Commits and pull requests that only GitHub names for another repository, which can be private. They help to decide, but what
-// an assistant writes can become public.
-function hide(text, looked) {
-  const lines = (looked?.states || []).filter(line => typeof line === 'string' && !line.startsWith('#')), named = new Set(lines.map(line => line.slice(0, line.indexOf(':')).toLowerCase()));
-  const facts = lines.map(line => line.slice(line.indexOf(':'))).join(' ');
-  const commits = facts.match(/\b[0-9a-f]{40}\b/g) || [], pulls = new Set((facts.match(/[\w-]+\/[\w.-]+#\d+/g) || []).map(name => name.toLowerCase()).filter(name => !named.has(name)));
-  return String(text).replace(/\b[0-9a-f]{7,40}\b/gi, found => commits.some(commit => commit.startsWith(found.toLowerCase())) ? '(a commit)' : found)
-    .replace(/(?:https:\/\/github\.com\/)?([\w-]+\/[\w.-]+)(?:#|\/(?:pull|issues)\/)(\d+)\b/g, (found, name, number) => pulls.has((name + '#' + number).toLowerCase()) ? '(a pull request)' : found);
+// What GitHub only says about another repository, which can be private: its commits, and the pull requests in it. This helps to
+// plan and to decide, but it does not belong into a public comment. What the issue itself names stays.
+function secrets({repository, own}, found) {
+  const pulls = [...(found?.closed?.nodes || []).map(node => node?.closer), ...(found?.named?.nodes || []).map(node => node?.source), found?.__typename === 'PullRequest' ? found : null];
+  return pulls.flatMap(pull => {
+    const name = pull?.__typename === 'PullRequest' && pullName(pull), commit = pull?.mergeCommit?.oid || (pull?.__typename === 'Commit' && !own ? pull.oid : '');
+    if (name ? own && name.toLowerCase().startsWith(repository.toLowerCase() + '#') : own) return [];
+    return [name, commit].filter(Boolean).map(value => value.toLowerCase());
+  });
+}
+function hide(text, secret = [], open = '') {
+  const known = String(open).toLowerCase(), names = new Set(secret.filter(value => value.includes('#'))), commits = secret.filter(value => /^[0-9a-f]{40}$/.test(value));
+  for (const [, name, number] of known.matchAll(LINKED)) names.delete(name + '#' + number);
+  const told = new Set((known.match(/(?<![0-9a-z])[0-9a-f]{7,40}(?![0-9a-z])/g) || []));
+  return String(text).replace(/(?<![0-9a-z])[0-9a-f]{7,40}(?![0-9a-z])/gi, found => {
+    const commit = commits.find(value => value.startsWith(found.toLowerCase()));
+    return commit && ![...told].some(value => commit.startsWith(value)) ? '(a commit)' : found;
+  }).replace(LINKED, (found, name, number) => names.has((name + '#' + number).toLowerCase()) ? '(a pull request)' : found);
+}
+// The same for each text in a brief
+function hideIn(value, secret, open) {
+  if (!secret?.length) return value;
+  if (typeof value === 'string') return hide(value, secret, open);
+  if (Array.isArray(value)) return value.map(item => hideIn(item, secret, open));
+  return value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, hideIn(item, secret, open)])) : value;
 }
 
-module.exports = {references, lookUp, hide, MOST};
+module.exports = {references, lookUp, hide, hideIn, MOST};

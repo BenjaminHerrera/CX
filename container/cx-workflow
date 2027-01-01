@@ -2478,7 +2478,7 @@ function lastDisagreement(state) {
   if (!found) return;
   state.onlyOwner = true;
   return found.text + (failed.length ? ' Failed as well: ' + failed.join(', ') + '.' : '') + ' No correction round is left (' + state.corrections + ' used, limit ' + correctionLimit(state) +
-    '). If it has to change, raise limits.correctionRounds in the brief, or finish it yourself.';
+    '). If it has to change, ' + (moreRounds(state) ? moreRounds(state)[0].toLowerCase() + moreRounds(state).slice(1) + ', or ' : '') + 'finish it yourself.';
 }
 // What a round has left open: findings, failed checks, or what the acceptance asked for
 function leftOpen(state, decision) {
@@ -2716,8 +2716,13 @@ function workflowHeads(state) {
 
 function limitMessage(state) {
   const limit = correctionLimit(state);
-  return 'Correction round limit reached (' + state.corrections + ' used, limit ' + limit + '). ' +
-    (Number.isInteger(state.rounds) ? 'This number was set for the queue. Allow more with cx workflows supervise QUEUE --max-rounds N, or with --max-rounds tier, or finish manually?' : Math.max(state.corrections,limit) < TIERS.marathon.correctionRounds ? 'Revise limits.correctionRounds up to ' + TIERS.marathon.correctionRounds + ' or finish manually?' : 'Review and finish the remaining work manually?');
+  return 'Correction round limit reached (' + state.corrections + ' used, limit ' + limit + '). ' + (moreRounds(state) ? moreRounds(state) + ' or finish manually?' : 'Review and finish the remaining work manually?');
+}
+// How the owner allows more rounds. A number for the queue counts more than the one in the brief.
+function moreRounds(state) {
+  const most = TIERS.marathon.correctionRounds, used = Math.max(state.corrections, correctionLimit(state));
+  if (used >= most) return '';
+  return Number.isInteger(state.rounds) ? 'Allow up to ' + most + ' with cx workflows supervise QUEUE --max-rounds N' + (TIERS[tierOf(state)].correctionRounds > used ? ' (or tier)' : '') : 'Revise limits.correctionRounds up to ' + most;
 }
 
 function correctionLimit(state, tier = tierOf(state), rounds = state.rounds) {
@@ -2792,7 +2797,8 @@ function changeTier(id, tier, mark, more = {}) {
   const other = more.rounds && more.roundsMark !== state.chosenRounds, rounds = other ? more.rounds : state.rounds;
   if (['completed','cancelled','failed'].includes(state.status)) throw Error('It has ended already');
   const same = tier === tierOf(state) && correctionLimit(state,tier,rounds) === correctionLimit(state) && !goesOnWith(state,tier,rounds);
-  if (same && !other) return 'nothing to change';
+  const noted = !other && (!mark || mark === state.chosenTier);
+  if (same && noted) return 'nothing to change';
   assertIdentity(state);
   // The queue tells an issue that works between two steps.
   if (liveConsumer(path.join(location(id),'consumer.lock'), state) || state.active || state.github?.intent) return same ? 'nothing to change' : 'from its next step on';
@@ -2805,7 +2811,7 @@ function changeTier(id, tier, mark, more = {}) {
     takeRounds(state, more);
     if (mark) state.chosenTier = mark;
     takeTier(state, tier);
-    if (same) return 'nothing to change';  // Only the choice is noted, so that it does not count again after a new brief.
+    if (same) { save(state); return 'nothing to change'; }  // Only the choice is noted, so that it does not count again after a new brief.
     if (!goesOn) return state.status === 'blocked' ? 'after its question is answered' : 'when it goes on';
     // As with a new brief that only raises this limit: the same commit gets a new review, and the work goes on from there.
     reviseState(state, structuredClone(state.brief));
@@ -2843,15 +2849,25 @@ function namedByIssue(state) {
 async function githubStates(state, texts, signal) {
   const repository = state.github?.repository || state.brief.github?.repository;
   if (!repository || signal?.aborted) return null;
-  try { return await facts.lookUp(execute, facts.references(texts, repository, [state.github?.issue || state.brief.github?.issue]), {signal}); }
-  catch { return null; }  // It only saves a question. Without it, everything works as before.
+  try {
+    const found = await facts.lookUp(execute, facts.references(texts, repository, [state.github?.issue || state.brief.github?.issue]), {signal});
+    if (!found) return null;
+    if (found.secret.length) state.secrets = [...new Set([...(state.secrets || []), ...found.secret])].slice(-100);
+    return {at:found.at, states:found.states};
+  } catch { return null; }  // It only saves a question. Without it, everything works as before.
 }
+const asking = new WeakSet();
 // A question often only asks whether something else is finished. Whoever answers it cannot look.
 async function addStates(state, signal) {
   if (state.status !== 'blocked' || state.question?.states) return;
-  trackQuestion(state);  // Before it is saved. As soon as others can see the question, somebody may answer it.
-  const found = await githubStates(state, [state.question.text, ...namedByIssue(state)], signal);
-  if (found) state.question.states = found;
+  // Before it is saved. As soon as others can see the question, somebody may answer it. An event of the watcher would save it
+  // half finished in between, so they wait.
+  asking.add(state);
+  try {
+    trackQuestion(state);
+    const found = await githubStates(state, [state.question.text, ...namedByIssue(state)], signal);
+    if (found) state.question.states = found;
+  } finally { asking.delete(state); }
 }
 async function prepareIssue(state, backend, signal) {
   const {id, preset: progress} = state;
@@ -2896,7 +2912,7 @@ async function prepareIssue(state, backend, signal) {
     if (git(state.worktree, ['rev-parse','HEAD']) !== state.base || git(state.worktree, ['status','--porcelain']))
       throw Error('Worktree changed during issue planning');
     try {
-      state.brief = validateBrief(preset.authoredBrief(state.brief, known ? JSON.parse(facts.hide(JSON.stringify(response ?? null), known)) : response));
+      state.brief = validateBrief(preset.authoredBrief(state.brief, response));
     } catch (error) {
       state.status = 'blocked';
       state.error = redact(error.message).slice(0, 1000);
@@ -2914,7 +2930,7 @@ async function prepareIssue(state, backend, signal) {
     journal(state, 'issue-authored', {digest: briefDigest(state.brief)});
   }
   takeChecks(state);  // So that the public plan names the checks that count.
-  const body = preset.publicBrief(state);
+  const body = preset.publicBrief({...state, brief:facts.hideIn(state.brief, state.secrets, namedByIssue(state).join('\n'))});
   if (Buffer.byteLength(body) > 49152 || redact(body) !== body) {
     // Nothing was sent. Plan again with the next answer instead of asking for a recovery.
     Object.assign(state, {status:'blocked', active:null, error:'CX did not post the plan. It is too long, or a part of it looks like a token or password, such as "password: value". How should CX word it?'});
@@ -3222,7 +3238,7 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
     const data=Buffer.alloc(size-from),fd=fs.openSync(spool,'r');
     try{return {from,text:data.subarray(0,fs.readSync(fd,data,0,data.length,from)).toString()};}finally{fs.closeSync(fd);}
   };
-  const drain=()=>{if(!fs.existsSync(spool))return;const {from,text}=unread(),whole=text.slice(0,text.lastIndexOf('\n')+1);for(const line of whole.split('\n').filter(Boolean)){
+  const drain=()=>{if(asking.has(state)||!fs.existsSync(spool))return;const {from,text}=unread(),whole=text.slice(0,text.lastIndexOf('\n')+1);for(const line of whole.split('\n').filter(Boolean)){
     const event=JSON.parse(line);
     if(!backend){enqueue(state,event);continue;}
     const key=event.deliveryId||createHash('sha256').update(line).digest('hex');state.github.watchSeen ||= [];

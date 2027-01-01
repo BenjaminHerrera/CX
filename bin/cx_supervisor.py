@@ -25,7 +25,7 @@ import tomllib
 import uuid
 from pathlib import Path
 
-from cx_workflows import NO_ANSWER, UUID, display_text, hide_states, own_scope, save_folders, save_login, saved_login, tiers
+from cx_workflows import NO_ANSWER, UUID, display_text, own_scope, save_folders, save_login, saved_login, tiers
 
 SCHEMA = 1
 INTERVAL = 60                # Seconds between two looks. A standstill has to be noticed within five minutes
@@ -1017,7 +1017,7 @@ class Queue:
             asking['over'] = True
             if found and all(kind == 'ANSWER' for kind, _ in found):
                 asking['decided'] = True
-                self.answer(item, incident, question, hide_states(words(found[-1][1], 2000), question.get('states')), BY_ASSISTANT)
+                self.answer(item, incident, question, words(found[-1][1], 2000), BY_ASSISTANT)
                 return True
             asking['declined'] = words(found[-1][1], 400) if found else ''
             self.store.event(self.record, 'declined', key=incident['key'], reason=asking['declined'] or 'no decision')
@@ -2130,7 +2130,7 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
             options += ['--without', ','.join(map(str, sorted(busy)))]
         found = json.loads(command('workflows', 'issues', *options, '--project', project, *(['--repository', repository] if repository != project else []), *extra, '--authorize', '--background', timeout=1100).strip().split('\n')[-1])
         kind, identity, members = 'batch', found['id'], None
-    elif [option for option in extra if not option.startswith(('--limits-for=', '--max-rounds='))] or args.exclusive or args.board_status:
+    elif [option for option in extra if not option.startswith('--limits-for=') and not (args.max_rounds and option.startswith('--max-rounds='))] or args.exclusive or args.board_status:
         raise Problem('These options belong to a new batch. Give issue numbers')
     elif args.items and all(UUID.fullmatch(item) for item in args.items):
         rows = {row['id']: row for row in json.loads(command('workflows', 'list', project, '--json'))}
@@ -2585,18 +2585,19 @@ def other_limits(store, data_home, cx, identity, args):
     results = ask_batch(store, data_home, cx, identity, dict(limits=chosen_limits(args)), 'limits', dict(tier=args.limits, issues=args.limits_for or None, rounds=args.max_rounds, by='session' if args.from_session else 'owner'), 'change the limits')
     if results is None:
         return 'The limits are noted. The batch takes them after what it does right now.'
-    if args.max_rounds and results.pop('rounds', None) is None:
-        raise Problem('This queue still runs with an older CX version, which cannot change the number of correction rounds. ' + ('It has taken the other limits. ' if args.limits or args.limits_for else '')
-                      + 'Try again when it has moved to the new version, or move it with --restart when nothing is in progress')
+    older = bool(args.max_rounds and results.pop('rounds', None) is None)
     with store.editing(identity, 'cx: the supervisor is just looking at this queue. Waiting for it ...'):
         record = store.read(f'{identity}.json')
         record['tier'] = args.limits or record.get('tier')
         record.setdefault('clocks', {})['next'] = 0
         rounds = f'the queue {identity[:8]} ' + ('as many correction rounds as its limits allow' if args.max_rounds == 'tier' else f'{args.max_rounds} correction rounds')
-        what = ' and '.join(([f'the queue {identity[:8]} {args.limits.capitalize()} limits'] if args.limits else []) + ([rounds] if args.max_rounds else []) + [f'#{value.split("=")[0].lstrip("#")} {value.split("=")[1].capitalize()} limits' for value in args.limits_for])
-        if args.from_session:  # The owner sees at once what was changed in their name.
+        what = ' and '.join(([f'the queue {identity[:8]} {args.limits.capitalize()} limits'] if args.limits else []) + ([rounds] if args.max_rounds and not older else []) + [f'#{value.split("=")[0].lstrip("#")} {value.split("=")[1].capitalize()} limits' for value in args.limits_for])
+        if args.from_session and what:  # The owner sees at once what was changed in their name.
             Queue(store, record, None, None).incident('limits', 'queue', secrets.token_hex(4), f'A session of {os.path.basename(record["project"])} has given {what}.', owner=True)
         store.write(f'{identity}.json', record)
+    if older:
+        raise Problem('This queue still runs with an older CX version, which cannot change the number of correction rounds. ' + ('It has taken the other limits. ' if what else '')
+                      + 'Try again when it has moved to the new version, or move it with --restart when nothing is in progress')
     details = {'now': 'goes on now', 'from its next step on': 'uses them from its next step on', 'nothing to change': 'has them already', 'at its start': 'gets them at its start',
                'after its question is answered': 'uses them as soon as its question is answered', 'when it goes on': 'uses them when it goes on'}
     fixed = results.pop('fixedRounds', None) or {}
