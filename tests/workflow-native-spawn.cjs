@@ -150,7 +150,7 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
     assert.equal(unresolvedChild(state),false);serve('failed',flagged);
     await assert.rejects(r.recover(),/re-verification: The provider has ended the worker with an error: This content was flagged/);
     assert.deepEqual([r.saved().active.nativeSpawn.childFailed,r.saved().refusals],[{kind:'cyberPolicy',reason:flagged.message},{dispatcher:1}]);assert.equal(unresolvedChild(r.saved()),true);
-    assert.match(r.saved().error||'The provider has ended',/^The provider has ended/);
+    assert.match(r.saved().error,/^The provider has ended the worker with an error: This content was flagged/);
     await assert.rejects(r.recover());assert.deepEqual(r.saved().refusals,{dispatcher:1},'The same worker counts once');
     Object.assign(state,r.saved());delete state.active.nativeSpawn.childFailed;delete state.refusals;r.interrupt({child,toolUseId:f.event.tool_use_id,parentCompleted:true,waitObserved:true});
     serve('completed');await r.recover();const s=r.saved();assert.equal(s.active,null);assert.equal(s.implemented,true);assert.equal(s.next,'review');assert.equal(s.corrections,2);assert.equal(r.events().length,0);

@@ -535,6 +535,8 @@ class Queue:
                 saved[item['key']] = dict(progress=now, since=now, failures=0, **(carried if carried.get('workflow') == item['id'] else {}))
             entry = saved[item['key']]
             row = item['row'] or {}
+            if item['state'] not in ('recovery', 'unreadable'):
+                entry.pop('again', None)  # It went on. The next refusal is a question for the owner again.
             if entry.get('workflow') != item['id']:  # Started over. Its questions count from one again.
                 for name in ('rules', 'recovery', 'asked', 'decided', 'head', 'probed', 'gone', 'limit'):
                     entry.pop(name, None)
@@ -1114,8 +1116,9 @@ class Queue:
         most = allowed['loginTries' if login else 'recoveriesInARow']  # None means no end.
         if state.get('command') not in (None, command) or state['count'] and 'command' not in state:
             # A failed try has found out what it needs, or an update knows more. That does not have to wait, also if CX had given up.
+            if state.get('command') or plan['total'] < allowed['recoveries']:
+                incident.pop('over', None)
             state.update(command=None, at=min(state['at'], now), count=state['count'] if most is None else min(state['count'], max(0, most - 1)))
-            incident.pop('over', None)
         plan.update(now=mark, may=True, over=bool(state.get('gone')) or most is not None and state['count'] >= most or plan['total'] >= allowed['recoveries'])
         key = ['recovery', item['key'], mark]
         if plan['over']:
@@ -1149,9 +1152,10 @@ class Queue:
             state.update(count=state['count'] + 1, since=now)
             plan['total'] += waits is WAITS
         state['at'] = now + waits[min(state['count'], len(waits) - 1)]
-        item['entry'].pop('again', None)
         error = self.recover(item, incident, 'recover', command)
         state['command'] = command if error else None
+        if not error:
+            item['entry'].pop('again', None)  # Until then, nothing has reached the provider.
         if not error:
             self.record['owed'] = True  # The batch may start once more for it. See handle_batch().
         elif re.search(r'remains alive|still alive|survived|stays unreadable|is still running', str(error)) and state['count'] == 1 and now - state['since'] < LATE:

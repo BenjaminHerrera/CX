@@ -2051,7 +2051,7 @@ async function provenWorker(state, file, options) {
       const {kind, reason} = error.endedTurn;
       info.childFailed = {...(kind && {kind}), ...(reason && {reason:redact(reason)})};
       noteRefusal(state, 'dispatcher', [reason, kind?.replace(/Policy/, ' policy')].join(' '));
-      if (state.error) state.error = redact(error.message);  // A recovery can find out later why it has stopped.
+      state.error = redact(error.message);  // A recovery can find out later why it has stopped.
       save(state);
     }
     throw error;
