@@ -48,6 +48,7 @@ Run these on your computer, outside CX.
 | `cx --setup-slurm ALIAS --shared-dir DIR` | [Set up Slurm for a server](#interactive-cpu-and-gpu-sessions) |
 | `cx --build` | Build the image and reuse cached layers |
 | `cx --rebuild` | Build every layer again |
+| `cx update` | [Install the newest release](UPGRADING.md#update-with-one-command). `--check` only looks, `--auto on` does it once a day |
 | `cx --doctor` | [Check the installation](#check-the-installation) |
 | `cx --version` | Show the version of CX |
 | `cx --help` | Show the built-in help |
@@ -195,6 +196,7 @@ interactive session with an account. **r** and **c** are for SSH mode.
 | **Ctrl-] s** | Open Sessions |
 | **Ctrl-] r** | Show the SSH terminal. If the connection was lost, connect again |
 | **Ctrl-] c** | Return to the assistant, or start it at a remote Bash prompt |
+| **Ctrl-] u** | After an update of CX, [move this session to the new version](UPGRADING.md#update-with-one-command) at once |
 | **Ctrl-] b** | Return from the scrolled-back output to the live screen |
 | **Ctrl-] m** | Turn mouse wheel capture on or off |
 | **Ctrl-] q** | Exit CX and stop all its assistants |
@@ -753,6 +755,7 @@ Set these on your computer when you start CX. Use absolute paths.
 | Variable | Default | Meaning |
 |---|---|---|
 | `CX_DATA_HOME` | `~/.local/share/cx/data` | Accounts, conversations and cache. Cannot overlap `~/.codex` or `~/.claude` |
+| `CX_RENEW` | `1` | `0` keeps this session on its version when CX is [updated](UPGRADING.md#update-with-one-command) |
 | `CX_CACHE_HOME` | `CX_DATA_HOME/cache` | [Package cache](#share-package-downloads) |
 | `CX_ENV_HOME` | `~/.local/share/cx/environments` | [Environment stores](#environment-stores) |
 | `CX_ENV_SHARED_HOME` | `CX_ENV_HOME/shared` | [Shared environments](#shared-environments) |

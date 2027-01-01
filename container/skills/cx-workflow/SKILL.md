@@ -100,7 +100,8 @@ watchdog or a timer for this, and do not implement the issues here yourself.
 `supervise ID --add 45,46`, also to a queue of single workflows, change the limit with
 `supervise ID --max-active N`, and end the supervision with `supervise ID --stop`.
 If the owner agrees to higher limits, use `supervise ID --limits marathon` or `supervise ID --limits-for 37=extended`. An
-issue that has stopped at such a limit then goes on by itself. `--tokens-per-day 50M` limits the usage of a day.
+issue that has stopped at such a limit then goes on by itself. If the output says that a number of correction rounds stays, add
+`supervise ID --max-rounds tier`. `--tokens-per-day 50M` limits the usage of a day.
 The order comes from the issues: `Depends on #40`, or `Depends on OWNER/REPO#12` for another
 repository. CX waits for such an issue even if it is not part of the queue, so the owner never
 has to say when the next one can start. Add missing dependencies to the issues before the

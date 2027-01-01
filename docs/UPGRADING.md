@@ -7,6 +7,46 @@
 An upgrade replaces the program on your computer and rebuilds the Docker image.
 Your projects, accounts, conversations and environments stay where they are.
 
+<a id="update-with-one-command"></a>
+
+## 🔄 Update With One Command
+
+```bash
+cx update             # install the newest release
+cx update --check     # only say whether there is one
+cx update --auto on   # look once a day, and install a new release by itself
+```
+
+CX takes the newest published release, never the development branch. It checks the checksums, builds the
+image and replaces the program last. If a step fails, your version stays in use and the message says
+why. This needs an installed CX: a [portable copy](INSTALL.md#portable-edition) and a Git checkout
+say what to do instead.
+
+**What is open moves by itself** as soon as it is idle:
+
+| What | How it gets the new version |
+|---|---|
+| A session in a terminal | Its container ends, and the same conversation goes on in the same terminal, with your options, folders and the files in `/tmp`. With SSH, the connection and the remote shell stay |
+| The Discord bot | Starts again between two answers |
+| A [queue](WORKFLOWS.md#keep-a-queue-moving) | Each issue ends its step first |
+| A single workflow | Keeps the version that it started with |
+
+**A session never moves while it would lose something:** an answer in progress, an open question, text that you
+have typed and not sent, a command or an assistant in the background, a workflow in this container, or remote work.
+It waits, and after ten minutes says why. Commands that only wait, `cx-call wait` and `cx-watch`, do not hold it up. They end, and
+the assistant gets one message to start them again.
+
+To move such a session at once, press **Ctrl-]**, let go, then **u**. In Discord, its channel offers **Move now**
+after half an hour. An answer is always finished first, but commands in the background end.
+
+| Setting | Effect |
+|---|---|
+| `cx update --auto on` or `off` | Automatic updates. They are off until you switch them on, because new code then runs without a question. The Discord bot tells you about each one. After three days of failed tries, it waits for you |
+| `cx update --sessions off` | Open sessions stay on their version until you press Ctrl-] u or open them again. `on` is the default |
+| `CX_RENEW=0` | The same for one session, when you start it |
+
+Sessions that were opened with 2.9.1 or earlier do not know this yet. Close them once and open them again.
+
 <a id="upgrade-to-v290"></a>
 <a id="upgrade-to-v280"></a>
 <a id="upgrade-to-v274"></a>

@@ -2,6 +2,37 @@
 
 # 📜 Changelog
 
+<a id="2100"></a>
+
+## 🔄 2.10.0 — Unreleased
+
+CX updates itself with one command or on its own, and everything that is open moves to the new version without an interruption.
+
+### ✨ New
+
+- **`cx update`** installs the newest release: it checks the checksums, builds the image and replaces the program last. If a step
+  fails, your version stays in use. `cx update --auto on` looks once a day and does it by itself.
+  See [Update With One Command](docs/UPGRADING.md#update-with-one-command). ([#179](https://github.com/BenjaminHerrera/CX/issues/179))
+- **Open sessions move to the new version by themselves** as soon as they are idle, with the same conversation, options and files.
+  An SSH connection stays. What would be lost keeps a session where it is. **Ctrl-] u** or a button in Discord moves it at once.
+- **The Discord bot restarts itself** after an update, between two answers, and tells you about the new version.
+- **CX looks up the issues that others depend on.** The planner and the assistant that decides learn whether an issue or pull request is closed
+  or merged, by what and when, also in other repositories. Until now, a queue could stop and ask you that.
+  ([#181](https://github.com/BenjaminHerrera/CX/issues/181))
+- **Approve exact files in the policy** of a queue, with `files` and `issues`. CX no longer stops there.
+- **Change the number of correction rounds while a queue works:** `--max-rounds 60`, or `--max-rounds tier`. If a number that you have set is in
+  the way of a higher tier, CX says so.
+
+### 🔄 Changed
+
+- **The Sessions menu is tidy.** A queue has one row, ended workflows leave the *Active* view, and the menu remembers its filters.
+  Conversations in which an assistant decided a question no longer appear as *Untitled Session*.
+  ([#180](https://github.com/BenjaminHerrera/CX/issues/180))
+
+### 🐛 Fixed
+
+- `supervise QUEUE --limits-for ISSUE=TIER` without `--limits` changed the limits and then ended with an error.
+
 <a id="291"></a>
 
 ## 🔄 2.9.1 — 2026-12-31

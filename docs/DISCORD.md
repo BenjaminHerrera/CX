@@ -48,9 +48,9 @@ two-factor login: whoever controls it can give commands to your computer.
    cx discord start
    ```
 
-If the menu warns that the bot is outdated, check `cx discord status` for the
-running and installed versions and builds. Run `cx discord stop`, then
-`cx discord start`, and reopen your terminals.
+After an [update of CX](UPGRADING.md#update-with-one-command), the bot starts again by itself as soon as no conversation
+works, and tells you about the new version. `cx discord status` shows the running and the installed
+version. A bot of 2.9.1 or earlier needs `cx discord stop`, then `cx discord start`.
 
 Setup saves the token in `~/.config/cx/discord-token`, readable only by you.
 Never paste the token into Discord or a conversation. If it leaks, choose **Reset

@@ -151,7 +151,7 @@ http.createServer((request, response) => {
       else if (url.pathname === '/graphql' && body.query.includes('issueOrPullRequest')) {
         const {variables} = body, data = {};
         for (let i = 0; 'k' + i in variables; i++) {
-          const row = variables['o' + i] + '/' + variables['n' + i] === 'owner/repo' ? issues.get(variables['k' + i]) : null;
+          const row = variables['o' + i] + '/' + variables['n' + i] === 'sim/board' ? issues.get(variables['k' + i]) : null;
           data['r' + i] = {issueOrPullRequest:row ? {__typename:'Issue', state:(row.state || 'open').toUpperCase(), stateReason:'COMPLETED', closedAt:'2027-01-01T00:00:00Z'} : null};
         }
         answer = {status:200, body:{data}};
