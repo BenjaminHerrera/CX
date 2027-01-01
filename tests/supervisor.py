@@ -155,7 +155,7 @@ class World:
                 self.processes[number] = []
                 return 0, json.dumps(dict(id=target, found=len(names), stopped=len(names), remaining=0, processes=[dict(name=name) for name in names])), ''
             return 0, json.dumps(dict(id=target, found=len(names), processes=[dict(name=name) for name in names])), ''
-        self.log.append((operation, number, *([given] if given else []), *(option for option in arguments if option in ('--stop-leftovers', '--supervised', '--continue', '--abandon-native', '--between-steps'))))
+        self.log.append((operation, number, *([given] if given else []), *(option for option in arguments if option in ('--stop-leftovers', '--supervised', '--continue', '--abandon-native', '--between-steps', '--approve-files'))))
         refuse = self.refuse.get(operation)
         if isinstance(refuse, BaseException):
             raise refuse
@@ -1947,6 +1947,39 @@ class Decisions(Case):
         self.assertEqual((asked, world.log), ([], []))
         self.assertIn('It is about something that no assistant can deliver or decide.', self.texts('physical phone')[0])
         self.assertEqual((self.question()['answeredBy'], self.question()['decisionsLeft']), ('owner', 5))
+
+    def test_files_that_the_owner_has_approved_by_name(self):
+        """The real case: the rules of a queue approved a file in words, and CX still stopped there, because words approve no files."""
+        def rule(text):
+            path = self.data / 'policy.toml'
+            path.write_text('questions = "assistant"\n[[answers]]\n' + text)
+            return supervisor.read_policy(str(path))
+        for wrong in ('files = ["a.ts"]', 'files = ["a.ts"]\nissues = [1]\nanswer = "Yes"', 'files = []\nissues = [1]', 'files = ["src/*.ts"]\nissues = [1]', 'files = ["src/"]\nissues = [1]',
+                      'files = ["../a.ts"]\nissues = [1]', 'files = ["/etc/passwd"]\nissues = [1]', 'files = "a.ts"\nissues = [1]', 'files = ["a.ts"]\nissues = ["1"]', 'files = ["a.ts"]\nmatch = "a"'):
+            with self.subTest(wrong), self.assertRaisesRegex(supervisor.Problem, 'Answer rule 1 (approves files|needs the exact names)'):
+                rule(wrong)
+        policy = rule('issues = [1]\nfiles = ["src/ResetPassword.tsx", "src/login.ts"]\n[[answers]]\nissues = [2]\nfiles = ["src/other.ts"]')
+        self.assertEqual(policy['answers'][0], dict(issues=[1], files=['src/ResetPassword.tsx', 'src/login.ts']))
+        world, asked = self.decided(1, 2)
+        self.record['policy'].update(answers=policy['answers'])
+        ask = lambda number, *files: world.ask(number, f'Approve sensitive paths {json.dumps(files)}?', files=list(files))
+        ask(1, 'src/ResetPassword.tsx')
+        self.look(1, 2)
+        self.assertEqual((world.log, asked, self.texts()), ([('answer', 1, '--approve-files')], [], []))
+        # One more file, another issue, or the same again and again: the owner decides.
+        ask(1, 'src/login.ts', 'src/secrets.ts')
+        ask(2, 'src/ResetPassword.tsx')
+        self.look(1, 3)
+        self.assertEqual((len(world.log), asked), (1, []))
+        self.assertEqual(len(self.texts('asks:')), 2)
+        for times in (2, 2):
+            ask(1, 'src/ResetPassword.tsx')
+            self.look(1, 2)
+            self.assertEqual(len(world.log), times)
+        # A question that only names a file in its words, without the check of CX, gets nothing.
+        world.ask(1, 'May I change src/login.ts?')
+        self.look(1, 2)
+        self.assertNotIn('--approve-files', world.log[-1])
 
     def test_what_cx_has_looked_up_goes_with_the_question(self):
         """The real case (#181): nobody could confirm that two issues of another repository were closed, and the queue waited."""

@@ -162,6 +162,9 @@ def read_policy(path=None, questions='owner'):
     if not isinstance(rules, list) or len(rules) > 50:
         raise Problem('Policy setting answers must be a list of at most 50 rules')
     for number, rule in enumerate(rules, 1):
+        if isinstance(rule, dict) and 'files' in rule:
+            policy['answers'].append(file_rule(number, rule))
+            continue
         issues, match = (rule.get('issues'), rule.get('match')) if isinstance(rule, dict) else (None, None)
         if (not isinstance(rule, dict) or not {'answer'} < set(rule) <= {'match', 'issues', 'answer'} or not isinstance(rule['answer'], str) or not rule['answer'].strip()
                 or match is not None and (not isinstance(match, str) or not match.strip())
@@ -176,6 +179,17 @@ def read_policy(path=None, questions='owner'):
             raise Problem(f'Answer rule {number} has no valid pattern: {error}') from None
         policy['answers'].append({key: value for key, value in dict(match=match, issues=issues, answer=rule['answer']).items() if value is not None})
     return policy
+
+
+def file_rule(number, rule):
+    """Files that CX treats as sensitive and that the owner has approved for certain issues. Only whole names, so that nothing else fits by accident."""
+    files, issues = rule.get('files'), rule.get('issues')
+    if set(rule) != {'files', 'issues'} or not isinstance(issues, list) or not issues or any(type(item) is not int for item in issues):
+        raise Problem(f'Answer rule {number} approves files, so it needs files and issues, and nothing else')
+    if not isinstance(files, list) or not 0 < len(files) <= 50 or any(
+            not isinstance(name, str) or not 0 < len(name) <= 500 or re.search(r'[*?\[\]{}\\\x00-\x1f]', name) or any(part in ('', '.', '..') for part in name.split('/')) for name in files):
+        raise Problem(f'Answer rule {number} needs the exact names of files as in the repository, such as "src/login.ts", without patterns and folders')
+    return dict(issues=issues, files=files)
 
 
 # Storage
@@ -302,7 +316,7 @@ def passages(policy, entry, question):
     used, rows = entry.get('rules') or {}, []
     for number, rule in enumerate(policy.get('answers') or [], 1):
         # A pattern says for which words the answer was written. If it did not fit, the answer was meant for another question.
-        if not rule.get('match') and entry.get('issue') in (rule.get('issues') or []) and not used.get(digest(rule), used.get(str(number))):
+        if rule.get('answer') and not rule.get('match') and entry.get('issue') in (rule.get('issues') or []) and not used.get(digest(rule), used.get(str(number))):
             rows.append((digest(rule), f'answer rule {number}', rule['answer']))
     guidance = (policy.get('guidance') or '').replace('\r\n', '\n').strip()
     parts = [guidance]
@@ -822,14 +836,18 @@ class Queue:
         asking, known = incident.get('asking'), incident.get('answer')
         if known:
             if now >= known['at']:
-                self.answer(item, incident, question, known['text'], known['authority'])
+                self.answer(item, incident, question, known['text'], known['authority'], known.get('files'))
             return
         if not incident['fresh'] and (not asking or asking['over']):
             if question.get('onlyOwner') and not asking:  # The owner knows it already, for example from an older version.
                 incident['asking'] = dict(at=now, over=True)
             return
+        if question.get('files') and not asking and self.approve(item, incident, question):
+            return
         if question['answerable'] and not question.get('ownerActs') and not asking:
             for number, rule in enumerate(policy['answers'], 1):
+                if rule.get('files'):
+                    continue
                 if question.get('onlyOwner') and not rule.get('match'):
                     continue  # It was not written for this question.
                 if rule.get('issues') and item['issue'] not in rule['issues'] or rule.get('match') and not self.fits(rule['match'], question['text']):
@@ -872,17 +890,32 @@ class Queue:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, before)
 
-    def answer(self, item, incident, question, text, authority):
-        what = 'answer: ' + words(text, 300)
+    def approve(self, item, incident, question):
+        """The owner has approved these files for this issue before, by their names. One more file, and they are asked."""
+        rules = [(number, rule) for number, rule in enumerate(self.record['policy']['answers'], 1) if rule.get('files') and item['issue'] in rule['issues']]
+        files = question['files']
+        used, mark = item['entry'].setdefault('rules', {}), 'files ' + digest(sorted(files))
+        if not set(files) <= {name for _, rule in rules for name in rule['files']} or used.get(mark, 0) >= 2:
+            return False
+        used[mark] = used.get(mark, 0) + 1
+        numbers = [str(number) for number, rule in rules if set(rule['files']) & set(files)]
+        self.answer(item, incident, question, 'These files are approved: ' + ', '.join(files), 'policy, answer rule ' + ' and '.join(numbers), files)
+        return True
+
+    def answer(self, item, incident, question, text, authority, files=None):
+        what = ('approval of files: ' + words(', '.join(files), 300)) if files else 'answer: ' + words(text, 300)
+        if files is not None and files != question.get('files'):
+            incident.pop('answer', None)  # It was given for other files.
+            return
         self.clean(item)
         try:
-            output = self.perform(incident, what, authority, 'workflows', 'answer', item['id'], self.record['project'], '--question', question['id'], '--text-stdin', *(['--by-assistant'] if authority == BY_ASSISTANT else []), '--authorize', given=text)
+            output = self.perform(incident, what, authority, 'workflows', 'answer', item['id'], self.record['project'], '--question', question['id'], *(['--approve-files'] if files else ['--text-stdin']), *(['--by-assistant'] if authority == BY_ASSISTANT else []), '--authorize', **({} if files else dict(given=text)))
             result = json.loads(output.strip().split('\n')[-1]) if output else None
         except (Problem, ValueError) as error:
             self.act(incident, what, authority, error, ok=False)
             tries = (incident.get('answer') or {}).get('tries', 0) + 1
             if tries < TELL_AFTER and 'no longer open' not in str(error):  # An answer belongs to one question, so it cannot count twice.
-                incident['answer'] = dict(text=text, authority=authority, tries=tries, at=self.now() + WAITS[tries])
+                incident['answer'] = dict(text=text, authority=authority, files=files, tries=tries, at=self.now() + WAITS[tries])
                 return
             incident.pop('answer', None)
             if incident.get('asking'):
@@ -892,7 +925,7 @@ class Queue:
         before = incident.pop('answer', None) or {}
         if output is None:  # Nobody knows whether it arrived. If the question is still open later, it did not.
             lost = before.get('lost', 0) + 1
-            incident['answer'] = dict(text=text, authority=authority, tries=TELL_AFTER - 1, lost=lost, at=self.now() + max(FOLLOW_UP, WAITS[min(lost, len(WAITS) - 1)]))
+            incident['answer'] = dict(text=text, authority=authority, files=files, tries=TELL_AFTER - 1, lost=lost, at=self.now() + max(FOLLOW_UP, WAITS[min(lost, len(WAITS) - 1)]))
             if lost == TELL_AFTER:
                 self.notify(incident, f'{incident["summary"]} CX gave the answer "{words(text, 200)}" {lost} times and does not know whether it arrives. It tries again with longer pauses. Please look at it.', question=question['id'], more=True)
         if result:
