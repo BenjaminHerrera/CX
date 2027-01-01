@@ -2,9 +2,11 @@
 
 # 📜 Changelog
 
-<a id="unreleased"></a>
+<a id="2101"></a>
 
-## 🔄 Unreleased
+## 🔄 2.10.1 — 2027-01-01
+
+A queue goes on after its provider has ended a worker with an error.
 
 ### 🐛 Fixed
 
