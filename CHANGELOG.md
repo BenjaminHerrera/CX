@@ -4,7 +4,7 @@
 
 <a id="2100"></a>
 
-## 🔄 2.10.0 — Unreleased
+## 🔄 2.10.0 — 2027-01-01
 
 CX updates itself with one command or on its own, and everything that is open moves to the new version without an interruption.
 

@@ -48,6 +48,7 @@ after half an hour. An answer is always finished first, but commands in the back
 
 Sessions that were opened with 2.9.1 or earlier do not know this yet. Close them once and open them again.
 
+<a id="upgrade-to-v291"></a>
 <a id="upgrade-to-v290"></a>
 <a id="upgrade-to-v280"></a>
 <a id="upgrade-to-v274"></a>
@@ -67,9 +68,9 @@ Sessions that were opened with 2.9.1 or earlier do not know this yet. Close them
 <a id="upgrade-to-v230"></a>
 <a id="update-from-an-earlier-cx-checkout"></a>
 
-## 🚀 Upgrade to 2.9.1
+## 🚀 Upgrade to 2.10.0
 
-1. Exit every running CX session.
+1. Exit every running CX session. This is the last time: later versions [reach open sessions by themselves](#update-with-one-command).
 2. [Back up your data](#keep-the-right-data) if you have not done so recently.
 3. Update and install. From a Git checkout:
 
@@ -79,27 +80,29 @@ Sessions that were opened with 2.9.1 or earlier do not know this yet. Close them
    ./install.sh
    ```
 
-   From a release, extract `cx-2.9.1-install.tar.gz` and run `./install.sh`
+   From a release, extract `cx-2.10.0-install.tar.gz` and run `./install.sh`
    inside it. If you installed with `--prefix`, use the same prefix again.
-4. Check the result and start a new session:
+4. Restart the Discord bot, also for the last time: `cx discord stop`, then `cx discord start`. If you
+   started it with `cx discord enable`, run that command again instead.
+5. Check the result and start a new session:
 
    ```bash
-   cx --version     # cx 2.9.1
+   cx --version     # cx 2.10.0
    cx --doctor
+   cx update --auto on   # if CX should update itself from now on
    ```
 
 **What to know about this release:**
 
 - **The image has to be rebuilt.** `./install.sh` does this. If you use
   `./install.sh --no-build`, run `cx --build` afterwards.
-- **Restart the Discord bot.** Run `cx discord stop`, then `cx discord start`. If you
-  started it with `cx discord enable`, run that command again instead.
-- **Queues of 2.8.0 and 2.9.0 move by themselves** as soon as the image is built. The steps in progress end first, so
+- **After an installation from a Git checkout, `cx update` works as well.** It installs the newest release in the same place.
+- **Queues of 2.8.0 and later move by themselves** as soon as the image is built. The steps in progress end first, so
   this can take up to an hour. `update = false` in the [policy](WORKFLOWS-REFERENCE.md#supervision) turns it off.
 - **Single workflows keep the version that they started with.** Let running ones
   finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
-- **A queue that stands still after an answer goes on** as soon as it runs with this version. You no longer
-  have to recover the issue yourself.
+- **The Sessions menu looks emptier.** Nothing was deleted. Ended workflows are under Status *All*, and the conversations in
+  which an assistant decided something appear with **F2**.
 
 **If you come from 2.8.0,** these changes are new for you too:
 
