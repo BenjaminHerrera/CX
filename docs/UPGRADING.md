@@ -14,7 +14,7 @@ Your projects, accounts, conversations and environments stay where they are.
 ```bash
 cx update             # install the newest release
 cx update --check     # only say whether there is one
-cx update --auto on   # look once a day, and install a new release by itself
+cx update --auto on   # look once an hour, and install a new release by itself
 ```
 
 CX takes the newest published release, never the development branch. It checks the checksums, builds the
@@ -42,7 +42,7 @@ after half an hour. An answer is always finished first, but commands in the back
 
 | Setting | Effect |
 |---|---|
-| `cx update --auto on` or `off` | Automatic updates. They are off until you switch them on, because new code then runs without a question. The Discord bot tells you about each one. After three days of failed tries, it waits for you |
+| `cx update --auto on` or `off` | Automatic updates. They are off until you switch them on, because new code then runs without a question. CX looks for a new release once an hour, and the Discord bot tells you about each one. An installation that failed is tried again after a day. After three failed tries, it waits for you |
 | `cx update --sessions off` | Open sessions stay on their version until you press Ctrl-] u or open them again. `on` is the default |
 | `CX_RENEW=0` | The same for one session, when you start it |
 

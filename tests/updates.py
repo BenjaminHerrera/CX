@@ -283,38 +283,44 @@ class Update(unittest.TestCase):
         self.cx()
         self.assertEqual(self.version(), '3.0.1')
 
-    def test_a_portable_copy_starts_no_daily_look(self):
+    def test_a_portable_copy_starts_no_look(self):
         cx_update.change(self.data, auto=True)
         copy = self.base / 'copy'
         (copy / 'bin').mkdir(parents=True)
         with mock.patch.object(cx_update, 'ROOT', copy), mock.patch.object(cx_update.subprocess, 'Popen') as started:
-            cx_update.start_daily(self.data, 'x')
+            cx_update.start_look(self.data, 'x')
         started.assert_not_called()
 
     def test_automatic_updates(self):
         self.install()
         self.publish('3.0.1')
         update = str(self.program / 'bin' / 'cx_update.py')
-        daily = lambda: subprocess.run([sys.executable, '-B', update, str(self.data), 'local/codex-isolated:latest', '--daily'], env=self.environment, check=True, timeout=100)
-        daily()
+        look = lambda name='--look': subprocess.run([sys.executable, '-B', update, str(self.data), 'local/codex-isolated:latest', name], env=self.environment, check=True, timeout=100)
+        saved = lambda: json.loads((self.data / 'update.json').read_text())
+        an_hour_later = lambda: cx_update.change(self.data, checked=time.time() - 3700)
+        look()
         self.assertEqual(self.version(), '3.0.0')  # Off until somebody switches it on
         self.assertIn('only when you run', self.cx('--auto'))
         self.assertIn('installs it by itself', self.cx('--auto', 'on'))
         self.set(fail='build')
         for attempt in range(1, 5):
-            daily()
-            daily()  # Once a day
-            saved = json.loads((self.data / 'update.json').read_text())
-            self.assertEqual(saved['tried'], {'3.0.1': min(attempt, 3)})
-            self.assertEqual(saved['failed']['last'], attempt >= 3)
-            cx_update.change(self.data, checked=time.time() - 90000)
+            look()
+            an_hour_later()
+            look()  # It looks again, but a failed installation waits for a day.
+            self.assertLess(time.time() - saved()['checked'], 60)
+            self.assertEqual(saved()['tried'], {'3.0.1': min(attempt, 3)})
+            self.assertEqual(saved()['failed']['last'], attempt >= 3)
+            cx_update.change(self.data, checked=time.time() - 3700, tried_at=time.time() - 90000)
         self.assertIn('The last automatic try failed', self.cx('--check'))
         self.set(fail=None)
-        self.publish('3.0.2')  # A new release gets new tries.
-        daily()
+        self.publish('3.0.2')  # A new release gets new tries, and does not wait for a day.
+        cx_update.change(self.data, checked=time.time() - 3000)
+        look()
+        self.assertEqual(self.version(), '3.0.0')  # Less than an hour later
+        an_hour_later()
+        look('--daily')  # What a bot of 2.11 says that still runs
         self.assertEqual(self.version(), '3.0.2')
-        saved = json.loads((self.data / 'update.json').read_text())
-        self.assertEqual((saved['auto'], saved['tried'], saved['failed']), (True, {}, None))
+        self.assertEqual((saved()['auto'], saved()['tried'], saved()['failed']), (True, {}, None))
         self.assertIn('only when you run', self.cx('--auto', 'off'))
 
     def test_other_copies_of_cx_say_what_to_do(self):

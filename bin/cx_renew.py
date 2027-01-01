@@ -454,7 +454,7 @@ class Renewal:
             return
         self.next = now + (LOOK if not self.waits or time.time() - self.waits < TELL or self.force else 4 * LOOK)
         home = self.bridge.menu.data_home
-        cx_update.start_daily(home, IMAGE)
+        cx_update.start_look(home, IMAGE)
         if not self.wanted():
             return
         self.tidy()
