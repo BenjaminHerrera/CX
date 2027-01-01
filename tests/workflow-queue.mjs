@@ -10,6 +10,7 @@ import path from 'node:path';
 import http from 'node:http';
 import {execFileSync, spawn, spawnSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
+import parent from '../container/cx-workflow-parent.cjs';
 
 const here = import.meta.dirname, fixtures = path.join(here, 'fixtures/queue'), runtime = path.join(here, '../container/cx-workflow');
 const MACHINES = process.argv[2] === 'machines', MARATHON = process.argv[2] === 'marathon', ROUNDS = 62, SPEED = 120;
@@ -83,6 +84,14 @@ const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const plan = () => new Map(read(path.join(store, 'batches', batch, 'state.json')).plan.map(row => [row.issue, row]));
 const child = number => read(path.join(store, plan().get(number).workflowId, 'state.json'));
 const events = number => fs.readFileSync(path.join(store, plan().get(number).workflowId, 'events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+// What a Git command leaves behind that was killed a while ago, or has still been alive right now
+const gitLock = (number, age = 'old') => {
+  const {worktree} = child(number), file = path.resolve(worktree, execFileSync(realGit, ['-C', worktree, 'rev-parse', '--git-path', 'index.lock'], {encoding:'utf8'}).trim());
+  fs.writeFileSync(file, 'half an index');
+  const at = age === 'old' ? 1 : Date.now() / 1000 + 86400;
+  fs.utimesSync(file, at, at);
+  return file;
+};
 const check = (name, run) => { run(); console.log('PASS ' + name); passed++; };
 // The scheduler ends as soon as nothing can go on without a person or a recovery.
 async function work(...args) {
@@ -165,11 +174,10 @@ try {
     });
     await work('--resume', batch);
     assert.equal(child(1).active.phase, 'review');
-    // If that hit a Git command, its lock is still there. CX leaves it to the owner, who removes it as the handbook says (#175).
-    const {worktree, gitLocks} = JSON.parse(cx(['status', child(1).id]).stdout);
-    for (const name of gitLocks) fs.rmSync(path.resolve(worktree, execFileSync(realGit, ['-C', worktree, 'rev-parse', '--git-path', name], {encoding:'utf8'}).trim()));
+    const lock = gitLock(1);  // It hit a Git command (#175).
     const recovered = cx(['batch-control', batch, 'stopped', 'recover', child(1).id, '--reconciled', '--continue']);
     assert.equal(recovered.status, 0, recovered.stderr);
+    assert.ok(!fs.existsSync(lock) && events(1).some(row => row.kind === 'git-lock-removed'));
     await work('--resume', batch);
     const {log, issues} = await ask({}), one = child(1);
     check('it finishes after more than 60 rounds, and then what waited for it', () => {
@@ -211,11 +219,14 @@ try {
       assert.ok(!Object.keys(ISSUES).some(number => plan().get(Number(number)).outcome === 'needs-recovery'), why());
       assert.ok(child(1).idleStop);
     });
+    // It ended between two steps, but in the middle of a Git command. No step was open, so nobody recovers this issue.
+    const lock = gitLock(1);
     // A request that nobody has read is no reason to stop the new version.
     fs.writeFileSync(path.join(store, 'batches', batch, 'add-' + randomUUID() + '.json'), JSON.stringify({move:'a'.repeat(16)}));
     await work('--resume', batch);
     const {log, issues} = await ask({}), one = child(1), order = log.filter(row => row.kind === 'merged').map(row => row.issue);
     check('a queue goes on while one issue has no machine, and finishes that one as well', () => assert.deepEqual(states(), Object.fromEntries(Object.keys(ISSUES).map(number => [number, 'merged'])), why()));
+    check('a Git lock from between two steps stops nothing', () => assert.ok(!fs.existsSync(lock) && events(1).some(row => row.kind === 'git-lock-removed')));
     check('the issue gives its place away, although only one may work', () => assert.ok(order.indexOf(1) >= 2 && order.indexOf(6) > order.indexOf(1), order.join()));
     check('it costs no correction, and no review for each merge of the others', () => {
       assert.deepEqual([one.corrections, one.question], [0, undefined]);
@@ -336,13 +347,21 @@ try {
 
   // What the supervisor and the owner do afterwards
   const control = (number, input, ...args) => cx(['batch-control', batch, 'stopped', args[0], plan().get(number).workflowId, ...args.slice(1)], input);
+  const lock = gitLock(14), young = gitLock(21, 'new');
   for (const number of [11, 14, 21]) {
     const recovered = control(number, undefined, 'recover', '--reconciled', '--continue');
     assert.equal(recovered.status, 0, recovered.stderr);
   }
+  // Nothing proves here that the container has ended. A merge of CX could still be at work, so its lock has to wait.
+  assert.deepEqual([fs.existsSync(lock), fs.existsSync(young), child(21).gitLocks], [false, true, ['index.lock']]);
+  fs.utimesSync(young, 1, 1);
   // The owner finishes one issue by hand, without a commit, and closes the other one on GitHub.
   fs.appendFileSync(child(7).worktree + '/items/7.txt', 'Written by the owner\n');
   await ask({close:12});
+  // The state still names a consumer that died with its container, and a recovery that wanted to clean up was killed as well.
+  const {id:dead} = child(12), file = path.join(store, dead, 'state.json');
+  fs.writeFileSync(file, JSON.stringify({...child(12), consumer:999999, consumerIdentity:{...parent.processIdentity(), pid:999999, flock:true}}));
+  fs.writeFileSync(path.join(store, dead, 'consumer.lock'), '888888', {mode:0o600});
   const seen = control(12, JSON.stringify({...child(12).brief, decisions:[...child(12).brief.decisions, 'Question: ' + child(12).question.text + ' Answer of the owner: I closed it.']}), 'revise', '--brief-stdin', '--authorize', '--continue');
   assert.equal(seen.status, 0, seen.stderr);
   const {brief} = child(7), answered = control(7, JSON.stringify({...brief, decisions:[...brief.decisions, 'Question: ' + child(7).question.text + ' Answer of the owner: It is complete as it is.']}), 'revise', '--brief-stdin', '--authorize', '--continue');
@@ -351,6 +370,12 @@ try {
   assert.equal(settled.status, 0, settled.stderr);
   const goal = child(18), known = control(18, JSON.stringify({...goal.brief, decisions:[...goal.brief.decisions, 'Question: ' + goal.question.text + ' Answer of the owner: Yes, record it as missing.']}), 'revise', '--brief-stdin', '--authorize', '--continue');
   assert.equal(known.status, 0, known.stderr);
+  // The container of the queue ended while this answer arrived. It was saved, but the command could not clean up any more (#176).
+  const marker = path.join(store, goal.id, 'consumer.lock');
+  fs.writeFileSync(marker, '999999', {mode:0o600});
+  const guard = path.join(store, goal.id, 'recovery.lock');  // The same of a killed recovery, an hour ago
+  fs.writeFileSync(guard, '999999', {mode:0o600});
+  fs.utimesSync(guard, 1, 1);
   await work('--resume', batch);
   ({log, issues, pulls} = await ask({}));
   check('an answer and a recovery finish the rest, each once', () => {
@@ -358,6 +383,7 @@ try {
     assert.deepEqual(log.filter(row => /twice|unknown|mistake/.test(row.kind)), []);
     assert.equal(log.filter(row => row.kind === 'merged').length, 18);
     assert.ok(events(7).some(row => row.kind === 'commits-taken-over'));
+    assert.ok(!fs.existsSync(guard) && !fs.existsSync(marker) && events(18).some(row => row.kind === 'lock-left-behind') && !fs.existsSync(lock));
     for (const number of [14, 21]) assert.ok(events(number).some(row => row.kind === 'commits-taken-over') && child(number).corrections === 1 && !child(number).questions, 'Issue ' + number);
     assert.match(execFileSync(realGit, ['--git-dir', github + '/repo.git', 'show', 'main:items/7.txt'], {encoding:'utf8'}), /Written by the owner/);
     assert.deepEqual(issues.filter(row => row.state === 'open').map(row => row.number), [10, 17, 20]);

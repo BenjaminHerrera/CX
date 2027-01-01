@@ -108,7 +108,7 @@ const result=(body,call)=>(body.messages||[]).flatMap(message=>Array.isArray(mes
     assert.deepEqual(fs.readFileSync(intentFile),intentBefore);assert.equal(requests.length,beforeRequests);
     if(!/^commit/.test(kill))assert.equal(fs.readFileSync(final.worktree+'/interrupted-claude-work.txt','utf8'),'retain dirty Claude fixture work');
     if(kill==='commit')assert.equal(events[0].git.commits,1);
-    if(kill==='commit-lock'){assert.deepEqual(events[0].git.locks,['index.lock']);assert(fs.existsSync(lock));assert.deepEqual(after.gitLocks,['index.lock']);}
+    if(kill==='commit-lock'){assert.deepEqual(events[0].git.locks,['index.lock']);assert(!fs.existsSync(lock));assert.deepEqual(after.gitLocks,[]);}
     receipt.abandonedWindow=events[0].window;receipt.abandonedGit=events[0].git;receipt.liveness={launcherLive:events[0].liveness.launcherLive,markedProcesses:events[0].liveness.markedProcesses};receipt.recoveryRefusedWithoutReplay=true;receipt.productStopped=stoppedBy(allEvents());assert(!fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x)).some(marked));
         }
    }else{

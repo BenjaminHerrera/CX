@@ -756,10 +756,14 @@ def removed_consumer(root):
         state = json.loads(read_regular(root/'state.json', 8*1024*1024))
         owner = state.get('consumerIdentity') or {}
         lock = root/'consumer.lock'
-        if owner or state.get('consumer') or os.path.lexists(lock):
-            if (owner.get('flock') is not True or owner.get('pid') != state.get('consumer')
-                    or read_regular(lock, 64) != str(owner['pid'])):
+        # Everybody who writes the marker holds the lifetime lock, which is ours now. If the state names nobody, a killed command has left it.
+        if not owner and not state.get('consumer') and os.path.lexists(lock):
+            read_regular(lock, 64)
+            lock.unlink()
+        if owner or state.get('consumer'):
+            if owner.get('flock') is not True or owner.get('pid') != state.get('consumer'):
                 raise ValueError('Unverified consumer lock')
+            read_regular(lock, 64)
             # Keep the original PID marker until cancellation commits.
             yield
             lock.unlink()

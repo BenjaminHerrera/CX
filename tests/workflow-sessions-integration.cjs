@@ -310,7 +310,10 @@ await test('cleanup-only recovery fails closed on unsafe terminal cleanup attemp
  const release=ownership.mutation(history('codex'),'codex',[randomUUID()]);try{await reject(/busy/);}finally{release();}
  fs.writeFileSync(claimFile,JSON.stringify({...JSON.parse(originalClaim),workflowId:randomUUID()}));await reject(/ownership mismatch/);fs.writeFileSync(claimFile,originalClaim);
  const account=process.env.CX_ACCOUNT;process.env.CX_ACCOUNT='other-fixture';try{await reject(/identity changed/);}finally{process.env.CX_ACCOUNT=account;}
- const lock=path.join(home,s.id,'consumer.lock');fs.writeFileSync(lock,String(process.pid));try{await reject(/Consumer is still alive/);}finally{fs.unlinkSync(lock);}
+ const lock=path.join(home,s.id,'consumer.lock');fs.writeFileSync(lock,String(process.pid));
+ // A command that works on a workflow holds this lock as long as it lives.
+ const held=fs.openSync(path.join(home,s.id,'consumer.flock'),'a+',0o600);assert.equal(require('node:child_process').spawnSync('flock',['-n','3'],{stdio:['ignore','ignore','ignore',held]}).status,0);
+ try{await reject(/Consumer is still alive/);}finally{fs.closeSync(held);fs.unlinkSync(lock);}
  for(const key of ['consumer','watcher']){s[key]=process.pid;write(s);await reject(/consumer is still alive|watcher is still alive/);s[key]=null;}
  const worktree=s.worktree;s.worktree=path.join(temporary,'missing-worktree');write(s);await reject(/Missing worktree/);s.worktree=worktree;write(s);
  const ready=path.join(temporary,'marked-child-ready');

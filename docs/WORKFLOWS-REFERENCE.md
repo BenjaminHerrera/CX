@@ -1289,7 +1289,7 @@ If a native worker was started but its result is not proven,
 It:
 
 - needs proof that the launcher and all processes of the worker are gone
-- keeps all commits, changed files, records and Git locks
+- keeps all commits, changed files and records
 - does not run the worker again and does not give back the round
 - returns to the review of what is there, and records a `native-abandoned` event
 - refuses if a GitHub write is also open. Resolve that first
@@ -1316,10 +1316,14 @@ reset or you signed in again.
 
 ### Locks
 
-- **Git locks.** A killed Git process can leave a file such as `index.lock`.
-  `gitLocks` in `status` names it. CX starts no new worker until it is gone.
-  Make sure that no Git process uses the worktree, then remove the file
-  yourself.
+- **Git locks.** A killed Git process can leave a file such as `index.lock`. CX removes this one
+  in the worktree that it made for the issue, if the container has ended or the file is older
+  than five minutes, and records `git-lock-removed`. Any other lock, such as `packed-refs.lock` or `config.lock`, can
+  belong to another Git process. `gitLocks` in `status` names it, and CX starts no new worker
+  until it is gone. Make sure that no Git process uses the repository, then remove the file yourself.
+- **`consumer.lock`.** A command that was killed can leave this file, for example an answer that
+  arrived while the container of its queue ended. The next start of the issue removes it, if no
+  process holds the issue any more, and records `lock-left-behind`.
 - **`recovery.lock`.** If a recovery itself was killed, this file stays in the
   workflow's directory. The next recovery removes it after five minutes, if no process
   holds it any more.
