@@ -2271,6 +2271,64 @@ class Decisions(Case):
         with self.assertRaisesRegex(supervisor.Problem, 'takes a part of the name'):
             self.save_answer('--after', 'me/sk-abcdefgh1234#5', '--text', 'x')
 
+    def waiting_assistant(self, *decisions, watch=True):
+        """An assistant that decides, in this order, and what it was asked."""
+        world, asked = self.decided(1, 2)
+        self.asked, left = [], list(decisions)
+
+        def decide(values):
+            asked.append(values['text'])
+            code = re.search(r'ANSWER ([0-9a-f]{6}): ', values['text'])[1]
+            return dict(ok=True, state='answered', text='I have looked.\n' + left.pop(0).replace('CODE', code))
+        world.decision = decide
+        if watch:
+            world.batch['watch'] = []
+            world.write(world.batch_dir / 'state.json', world.batch)
+        world.pending(2, 'skipped', dependencies=[1], unmerged=[1])
+        world.ask(1, 'The endpoint of the backend is missing. How should it go on?')
+        return world, asked
+
+    def test_an_assistant_can_decide_to_wait(self):
+        world, asked = self.waiting_assistant('WAIT CODE: me/backend#62, #85: Use the new endpoint.')
+        with self.patched():
+            self.look(1, 3)
+            self.assertEqual((len(asked), self.answers()), (1, []))  # It does not go on without them.
+            self.assertRegex(asked[0], r'or "WAIT [0-9a-f]{6}: OWNER/REPO#12, #34: " and your decision')
+            self.assertEqual(self.asked, [dict(watch=['me/backend#62', '#85'])])
+            text, = self.texts()
+            self.assertIn('The assistant has decided that #1', text)
+            self.assertIn('as soon as me/backend#62, #85 are merged and closed: "Use the new endpoint."', text)
+            world.told.clear()
+            self.seen('open', 'open')
+            self.look(30, 100)  # Two days
+            self.assertEqual((self.texts(), self.answers(), len(asked)), ([], [], 1))
+            self.assertIn('Has a saved answer and waits for me/backend#62 (open), #85 (open)', supervisor.show(self.report()))
+            self.seen('done', 'done')
+            self.look(1, 3)
+            self.assertEqual(len(self.answers()), 1)
+            self.assertRegex(self.answers()[0], r'^Use the new endpoint\. \(Added by CX, which looked on GitHub at ')
+            self.assertEqual([action['authority'] for incident in self.record['incidents'] for action in incident['actions'] if 'Use the new' in action['what']], ['policy, decision of the assistant, after me/backend#62, #85'])
+            self.assertEqual(world.by_assistant, [1])  # Not the words of the owner
+            self.assertEqual((self.states()[1], self.record['held']), ('working', {}))
+
+    def test_an_assistant_cannot_wait_for_ever(self):
+        for decision, reason in (('#2: Go on.', '#2 itself waits for #1, so neither'), ('o/r#1: Go on.', '#1 cannot wait for itself'), ('the backend: Go on.', 'It names no issues in the form'),
+                                 ('#85:', 'It names no issues in the form'), ('#85 or #86: Go on.', 'It names no issues in the form')):
+            with self.subTest(decision):
+                self.setUp()
+                world, asked = self.waiting_assistant('WAIT CODE: ' + decision)
+                with self.patched():
+                    self.look(1, 4)
+                self.assertEqual((len(asked), self.answers(), self.record.get('held') or {}), (1, [], {}))
+                self.assertEqual(len(self.texts(reason)), 1)  # The owner decides.
+
+    def test_when_an_assistant_is_not_told_that_it_can_wait(self):
+        world, asked = self.waiting_assistant('ANSWER CODE: Go on.', watch=False)  # The queue runs with an older version.
+        world.batch.pop('watch', None)
+        with self.patched():
+            self.look(1, 2)
+        self.assertEqual((len(asked), 'WAIT' in asked[0], len(self.answers())), (1, False, 1))
+
     def test_two_that_wait_for_each_other(self):
         world, _ = self.saved_queue(onlyOwner=True)
         with self.assertRaisesRegex(supervisor.Problem, '#2 itself waits for #1, so neither'):

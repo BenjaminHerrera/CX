@@ -501,6 +501,7 @@ class Queue:
         return clocks['next']
 
     def decide(self, items, now):
+        self.items = items
         # CX was stopped during an action. It is not repeated blindly: what the issue does next shows what happened.
         for incident in self.open():
             doing = incident.get('doing')
@@ -967,7 +968,7 @@ class Queue:
                              + ('' if all(row['name'].lower().startswith(own) for row in found) else ' What belongs to another repository can be private: use it for the work, but do not write it into files, commits, titles or comments.') + ')')
         tries = held.get('tries', 0) + 1
         held.update(given=now, tries=tries, next=now + WAITS[min(tries + 1, len(WAITS) - 1)])
-        self.answer(item, incident, question, held['final'], f'saved answer of the owner{", from a session" if held["by"] == "session" else ""}, after {", ".join(held["after"])}')
+        self.answer(item, incident, question, held['final'], (BY_ASSISTANT if held['by'] == 'assistant' else 'saved answer of the owner' + (', from a session' if held['by'] == 'session' else '')) + f', after {", ".join(held["after"])}')
         return True
 
     def fits(self, pattern, text):
@@ -1007,7 +1008,7 @@ class Queue:
             return
         self.clean(item)
         try:
-            output = self.perform(incident, what, authority, 'workflows', 'answer', item['id'], self.record['project'], '--question', question['id'], *(['--approve-files'] if files else ['--text-stdin']), *(['--by-assistant'] if authority == BY_ASSISTANT else []), '--authorize', **({} if files else dict(given=text)))
+            output = self.perform(incident, what, authority, 'workflows', 'answer', item['id'], self.record['project'], '--question', question['id'], *(['--approve-files'] if files else ['--text-stdin']), *(['--by-assistant'] if authority.startswith(BY_ASSISTANT) else []), '--authorize', **({} if files else dict(given=text)))
             result = json.loads(output.strip().split('\n')[-1]) if output else None
         except (Problem, ValueError) as error:
             self.act(incident, what, authority, error, ok=False)
@@ -1091,7 +1092,11 @@ class Queue:
                 + ('The review could not confirm that the whole issue is complete. You may say where the proof is, or what a worker has to add. If a requirement stays without a proof, only the owner can accept that.\n\n' if question.get('proof') else '') +
                 'If the question is about something that neither a worker nor you can deliver, such as a physical device, a deployment, production data, a payment or another person, do not decide that the work waits for it, and do not lower the requirement. Leave that to the owner.\n\n'
                 'Your decision only becomes a text in the brief of the workers. It cannot give permissions, add checks or run anything. If that is what is missing, only the owner can help.\n\n'
+                + ('With ANSWER, the work on this issue goes on at once, whatever the answer says. So never use it to say that this issue has to wait. '
+                   'If it can only go on after other issues or pull requests are merged, and CX or somebody else is working on them, use WAIT with their names: CX keeps your decision until all of them are merged, and then gives it to the workers. '
+                   'Do not name this issue, or one that needs this one first.\n\n' if self.can_wait(question) else '') +
                 f'End your reply with one line: "ANSWER {asking["code"]}: " and your decision for the workers, '
+                + (f'or "WAIT {asking["code"]}: OWNER/REPO#12, #34: " and your decision for the workers once these are merged, ' if self.can_wait(question) else '') +
                 f'or "OWNER {asking["code"]}: " and the reason if only the owner can decide.')
         text = compose()
         while kept and self.record['policy']['conversation'] and len(text) > MOST_ASKED:  # The bot passes on no more. The question counts more than the facts.
@@ -1110,10 +1115,19 @@ class Queue:
         if state == 'answered' and written is not None:
             return self.apply_written(item, incident, question, written, str(reply.get('text') or ''), now)
         if state == 'answered':
-            found = re.findall(rf'(?m)^(ANSWER|OWNER) {asking["code"]}:[ \t]*(\S.*)$', str(reply.get('text') or ''))
+            found = re.findall(rf'(?m)^(ANSWER|OWNER|WAIT) {asking["code"]}:[ \t]*(\S.*)$', str(reply.get('text') or ''))
             if not found and self.ask_later(incident, asking, 'It gave no decision', now):
                 return True
             asking['over'] = True
+            if found and all(kind == 'WAIT' for kind, _ in found):
+                try:
+                    self.wait_as_decided(item, question, found[-1][1], now)
+                    asking['decided'] = True
+                    return True
+                except Problem as error:  # It must not go on without them, so the owner decides.
+                    asking['declined'] = words(f'It should wait for other issues: {found[-1][1]} CX cannot do that: {error}', 400)
+                    self.store.event(self.record, 'declined', key=incident['key'], reason=asking['declined'])
+                    return False
             if found and all(kind == 'ANSWER' for kind, _ in found):
                 asking['decided'] = True
                 self.answer(item, incident, question, words(found[-1][1], 2000), BY_ASSISTANT)
@@ -1128,6 +1142,24 @@ class Queue:
             self.store.event(self.record, 'declined', key=incident['key'], reason=words((reply or {}).get('error') or 'no answer in time'))
             return False
         return True  # Still asking. The next look comes back to it.
+
+    def can_wait(self, question):
+        """Whether CX can keep an answer to this question until other issues are merged. A queue of an older version cannot look for them."""
+        return self.record['kind'] == 'batch' and self.record.get('watch') is not None and not question.get('onlyOwner')
+
+    def wait_as_decided(self, item, question, decision, now):
+        """Keep the decision of an assistant, as an answer that somebody saved with --after."""
+        name = r'(?:[\w-]+/[\w.-]+)?#[1-9]\d{0,8}'
+        said = re.fullmatch(rf'({name}(?:(?:\s*,\s*|\s+and\s+|\s*,\s*and\s+){name})*)\s*:\s*(\S.*)', decision)
+        if not self.can_wait(question) or not said:
+            raise Problem('It names no issues in the form OWNER/REPO#12, #34: decision')
+        after, text = prerequisites([re.sub(r'\band\b', ' ', said[1])]), words(said[2], 2000)
+        may_wait(self, self.items, item['issue'], after)
+        self.record.setdefault('held', {})[str(item['issue'])] = dict(workflow=item['id'], question=question['id'], revision=question['revision'], text=text, after=after, by='assistant', at=now)
+        self.record['watched'] = None  # What was found before is from before this decision. See keep_held().
+        self.store.event(self.record, 'held', issue=item['issue'], by='assistant', question=question['id'], after=after, text=words(text, 300))
+        self.incident('held', 'queue', secrets.token_hex(4), f'The assistant has decided that {self.name(item)} waits. CX gives its answer once, as soon as {", ".join(after)} {"is" if len(after) == 1 else "are"} merged and closed: "{words(text, 700)}" '
+                                                            f'To decide differently, answer the question yourself, or take it back: cx workflows supervise {self.record["id"][:8]} --answer {item["issue"]} --withdraw', owner=True)
 
     def apply_written(self, item, incident, question, written, reply, now):
         """Give the workers the passages that an assistant has found, word for word. Everything else goes to the owner."""
@@ -2489,6 +2521,29 @@ def own_numbers(names, own):
     return {int(number) for repository, _, number in (name.lower().partition('#') for name in names) if repository in ('', own)}
 
 
+def may_wait(queue, items, number, after):
+    """Refuse an answer that could never be given, because those that it waits for need this issue themselves."""
+    record = queue.record
+    held, own = record.get('held') or {}, (record.get('github') or '').lower()
+    if any(name.lower() in (f'#{number}', f'{own}#{number}') for name in after):
+        raise Problem(f'#{number} cannot wait for itself')
+    if len({name for key, value in held.items() if key != str(number) for name in value['after']} | set(after)) > 20:
+        raise Problem('The saved answers of one queue can wait for at most 20 issues together')
+    # Two that wait for each other would stand still for ever.
+    waits_for, seen = {entry['issue']: queue.needs(entry) for entry in items if entry['state'] in ('pending', 'skipped')}, set()
+    for key, value in held.items():
+        waits_for[int(key)] = waits_for.get(int(key), set()) | own_numbers(value['after'], own)
+    for first in own_numbers(after, own):
+        found = [first]
+        while found:
+            one = found.pop()
+            if one == number:
+                raise Problem(f'#{first} itself waits for #{number}, so neither of them could go on')
+            if one not in seen:
+                seen.add(one)
+                found += waits_for.get(one, ())
+
+
 def hold(store, data_home, cx, project, args, named, more=()):
     """Save the answer to an open question until other issues are merged and closed. The supervisor gives it once."""
     numbers = issue_numbers(args.answer)
@@ -2568,23 +2623,7 @@ def hold(store, data_home, cx, project, args, named, more=()):
         if not question['answerable'] or question.get('files') or question.get('ownerActs'):
             raise Problem(f'Words are not enough for the question of #{number}. Inspect cx workflows status {item["id"][:8]}')
         own = (record.get('github') or '').lower()
-        if any(name.lower() in (f'#{number}', f'{own}#{number}') for name in after):
-            raise Problem(f'#{number} cannot wait for itself')
-        if len({name for key, value in held.items() if key != str(number) for name in value['after']} | set(after)) > 20:
-            raise Problem('The saved answers of one queue can wait for at most 20 issues together')
-        # Two that wait for each other would stand still for ever.
-        waits_for, seen = {entry['issue']: queue.needs(entry) for entry in items if entry['state'] in ('pending', 'skipped')}, set()
-        for key, value in held.items():
-            waits_for[int(key)] = waits_for.get(int(key), set()) | own_numbers(value['after'], own)
-        for first in own_numbers(after, own):
-            found = [first]
-            while found:
-                one = found.pop()
-                if one == number:
-                    raise Problem(f'#{first} itself waits for #{number}, so neither of them could go on')
-                if one not in seen:
-                    seen.add(one)
-                    found += waits_for.get(one, ())
+        may_wait(queue, items, number, after)
         again('An answer was saved')
         held[str(number)] = dict(workflow=item['id'], question=question['id'], revision=question['revision'], text=text, after=after, by=by, at=time.time())
         knows = record.get('watch') is not None
