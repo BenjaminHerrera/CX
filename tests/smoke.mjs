@@ -642,6 +642,18 @@ check('clean releases exclude runtime data and run after extraction',()=>{
     else { reset(); run('bash',[path.join(bundle,'cx'),project],{env:{...env,CX_CODEX_HOME:path.join(bundle,'data/codex')}}); contains(lastRun(),`src=${bundle}/data/codex`); }
   }
 });
+await test('each part of the tests runs on GitHub',() => {
+  const ci=fs.readFileSync(path.join(root,'.github/workflows/ci.yml'),'utf8'),script=fs.readFileSync(path.join(root,'scripts/offline-checks.sh'),'utf8');
+  const parts=script.match(/^parts=\(\n([^)]*)\n\)/m)[1].split('\n').map(line => line.trim().replaceAll('"','').split(' '));
+  const groups=[...script.matchAll(/^if group ([a-z-]+);/gm)].map(match => match[1]),named=parts.flat();
+  assert.deepEqual(JSON.parse(ci.match(/^ +part: (\[.*\])$/m)[1]),parts.map((_,index) => index+1));
+  assert.ok(ci.includes(`offline-checks.sh \${{ matrix.part }}/${parts.length}`));
+  assert.equal(new Set(named).size,named.length);
+  assert.deepEqual(named.filter(name => !groups.includes(name)),[]);
+  // The rules of main name this check. Skipped instead of failed, it would count as passed.
+  assert.match(ci,/\n  offline:\n    name: Offline checks\n    needs: parts\n(?: +#.*\n)?    if: always\(\)\n/);
+  for (const wrong of ['0/4','5/4','1/3','01/4','x/4']) assert.equal(spawnSync('bash',[path.join(root,'scripts/offline-checks.sh'),wrong]).status,2);
+});
 console.log(`\n${checks} offline checks passed. Docker build/runtime and live login were not tested.`);
 } finally {
   fs.rmSync(temp,{recursive:true,force:true});

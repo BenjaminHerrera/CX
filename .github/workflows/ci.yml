@@ -14,10 +14,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  offline:
-    name: Offline checks
+  parts:
+    name: Offline Checks, Part ${{ matrix.part }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -30,82 +34,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Install test-only dependencies
+      - name: Install Test-Only Dependencies
         run: |
           sudo apt-get update
           sudo apt-get install --yes tmux
-          bash scripts/offline-checks.sh setup
-      - name: Wrapper, installation, and package checks
-        run: bash scripts/offline-checks.sh smoke
-      - name: Account Isolation and CLI Adapter Checks
-        run: bash scripts/offline-checks.sh accounts
-      - name: Workflow Runtime Checks
-        timeout-minutes: 5
-        run: bash scripts/offline-checks.sh workflow
-      - name: Unattended Queue Checks
-        timeout-minutes: 8
-        run: bash scripts/offline-checks.sh queue
-      - name: Native Dispatch Authority
-        timeout-minutes: 3
-        run: bash scripts/offline-checks.sh native-dispatch
-      - name: Native Dispatch Fixture Checks
-        run: bash scripts/offline-checks.sh native-fixtures
-      - name: GitHub Workflow Checks
-        timeout-minutes: 3
-        run: bash scripts/offline-checks.sh github
-      - name: GitHub Write Crash Recovery Checks
-        timeout-minutes: 3
-        run: bash scripts/offline-checks.sh github-write
-      - name: GitHub Merge Crash Recovery Checks
-        timeout-minutes: 3
-        run: bash scripts/offline-checks.sh github-merge
-      - name: Workflow Ownership Checks
-        timeout-minutes: 3
-        run: bash scripts/offline-checks.sh ownership
-      - name: Workflow Sessions Integration Checks
-        timeout-minutes: 3
-        run: bash scripts/offline-checks.sh sessions
-      - name: Workflow Parent Delivery Checks
-        timeout-minutes: 3
-        run: bash scripts/offline-checks.sh parent
-      - name: Native Parent Delivery Opt-In Checks
-        timeout-minutes: 3
-        run: bash scripts/offline-checks.sh parent-native
-      - name: Current Parent Binding Checks
-        timeout-minutes: 3
-        run: bash scripts/offline-checks.sh parent-current
-      - name: Claude Parent Delivery Checks
-        timeout-minutes: 3
-        run: bash scripts/offline-checks.sh parent-claude
-      - name: Native Managed Claude Parent Opt-In Checks
-        timeout-minutes: 3
-        run: bash scripts/offline-checks.sh parent-claude-native
-      - name: Managed Claude Parent Fixture Checks
-        timeout-minutes: 3
-        run: bash scripts/offline-checks.sh parent-claude-fixtures
-      - name: Codex Configuration Checks
-        timeout-minutes: 3
-        run: bash scripts/offline-checks.sh codex-config
-      - name: Workflow Session Menu Checks
-        timeout-minutes: 3
-        run: bash scripts/offline-checks.sh workflow-menu
-      - name: Discord Bot Checks
-        timeout-minutes: 3
-        run: bash scripts/offline-checks.sh discord
-      - name: Native Workflow Checks
-        timeout-minutes: 3
-        run: bash scripts/offline-checks.sh native
-      - name: Remote CLI checks
-        run: bash scripts/offline-checks.sh remote
-      - name: Watch checks
-        run: bash scripts/offline-checks.sh watch
-      - name: MCP checks
-        run: bash scripts/offline-checks.sh mcp
-      - name: SSH bridge checks
-        run: bash scripts/offline-checks.sh ssh
-      - name: Slurm setup checks
-        run: bash scripts/offline-checks.sh slurm
-      - name: Screen and native terminal checks
-        run: bash scripts/offline-checks.sh screens
-      - name: Whitespace checks
-        run: bash scripts/offline-checks.sh whitespace
+      - name: Checks of This Part
+        run: bash scripts/offline-checks.sh ${{ matrix.part }}/4
+
+  # The rules of main require a check with this name.
+  offline:
+    name: Offline checks
+    needs: parts
+    # Without this, the job is skipped after a failed part, and GitHub counts a skipped check as passed.
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every Part Has Passed
+        run: test "${{ needs.parts.result }}" = success
