@@ -82,6 +82,7 @@ assert.equal(names([Array.from({length:50}, (_, i) => '#' + (i + 1)).join(' ')])
   // The name of a branch elsewhere can say something that is not public.
   assert.equal(byPull.line, `me/other#20: issue, closed as completed on 2026-12-31. Merged pull request: me/other#49 merged on 2026-12-31 (commit ${sha})`);
   assert.match((await look2(closing(), {own:true})).line, /merged on 2026-12-31 into main \(commit/);
+  assert.doesNotMatch((await look2(closing({repository:{nameWithOwner:'me/secret'}, baseRefName:'release/customer'}), {own:true})).line, /customer/);
   const cx = {...early, headRefName:'cx-workflow/20-add-it', title:'Add it', body:'Refs #20'};
   for (const [found, mark, pulls = []] of [
     // CX merges, and then closes the issue itself. Its base branch is the one that the owner has chosen.
@@ -99,6 +100,10 @@ assert.equal(names([Array.from({length:50}, (_, i) => '#' + (i + 1)).join(' ')])
     [naming(pull(5, {...early, body:'Unlike #20, this is small', headRefName:'release/20-1'})), 'unproven'],
     [naming(pull(5, {...early, body:'Refs #20', baseRefName:'feature/next'})), 'unproven'],
     [naming(pull(5, {...early, body:"This doesn't fix #20."})), 'unproven'], [closing({body:'This does not fix #20.'}), 'unproven'], [linked(pull(5, {...early, body:'It is not clear why, and it does not close #20'})), 'unproven'],
+    [closing({body:"It can't yet fully fix #20"}), 'unproven'], [closing({body:'Without closing https://github.com/me/other/issues/20 for now'}), 'unproven'],
+    // Ordinary words in front of it, and a revert that is the solution
+    ...['Do not crash on empty input (fixes #20)', 'Login does not work without a proxy, closes #20', 'Never loses a line.\n\nFixes #20', 'It was not #19. Fixes #20'].map(body => [closing({body}), 'done', ['me/other#49']]),
+    [closing({title:'Revert "Add a cache"', body:'Reverts me/other#15\n\nFixes #20'}), 'done', ['me/other#49']],
     [closing({title:'Revert "Add it"', body:'Reverts me/other#4, which closes #20'}), 'unproven'], [naming(pull(5, {...cx, title:'Revert "Add it"'})), 'unproven'],
     [issue({state:'OPEN', stateReason:'REOPENED', closedAt:null, closed:{nodes:[{closer:pull(49)}]}}), 'open'],
     [issue({stateReason:'NOT_PLANNED', closed:{nodes:[{closer:pull(49)}]}}), 'dropped'], [issue({stateReason:'DUPLICATE'}), 'dropped'],

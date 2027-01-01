@@ -237,6 +237,7 @@ try {
     check('the workers know the answer, and nothing about another repository gets into a comment', () => {
       assert.deepEqual([states(), issues[0].state], [{1:'merged'}, 'closed'], why());
       assert.ok(child(1).brief.decisions.some(text => text.includes(sha)));
+      assert.equal(pulls[0].title, 'Add Item 1 After (another repository)');
       const review = pulls[0].comments.join('\n'), all = [pulls[0].title, pulls[0].body, review, ...comments].join('\n');
       assert.match(review, /The brief says: .*Answer of the owner: Go on\. \(Added by CX: \(another repository\): issue, closed as completed on 2027-01-01\. Merged pull request: \(another repository\) merged on 2027-01-01 \(commit \(a commit\)\)\.\)/);
       assert.doesNotMatch(all, /other\/app|cccc|secret-customer/);
@@ -297,7 +298,9 @@ try {
       assert.match(seen[2].rows[0].line, /^sim\/board#1: issue, closed as completed on 2027-01-01\. Merged pull request: sim\/board#\d+ merged on 2027-01-01 into main \(commit [0-9a-f]{40}\)$/);
       assert.equal(seen[2].rows[1].line, 'other/app#9: issue, closed as completed on 2027-01-01. Merged pull request: other/app#12 merged on 2027-01-01 (commit ' + sha + ')');
       assert.deepEqual([left, watched, watchSecrets, status], [[], undefined, ['other/app#9', 'other/app#12', sha], 'finished']);  // What another repository says is never published.
-      assert.ok(log.filter(row => row.kind === 'watched').length < 60, 'too many requests');
+      // At most one look at each in two minutes of the queue, which are one second here
+      const at = log.filter(row => row.kind === 'watched' && row.name === 'other/app#9').map(row => row.at);
+      assert.ok(at.length > 2 && at.slice(1).every((time, i) => time - at[i] > 600), at.map(time => time - at[0]).join());
     });
     check('CX starts the checks again, each time once', () => {
       assert.equal(log.filter(row => row.kind === 'rerun').length, 2);

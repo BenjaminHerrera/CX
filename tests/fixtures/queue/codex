@@ -48,7 +48,7 @@ const ROLES = [['preflight', 'CX execution preflight'], ['reviewer', 'Fresh revi
   }
   if (does === 'needs-device' && !prompt.includes('Answer of the owner: ')) return say({question:'The issue wants a result from a physical phone, which nobody here has. May the item be finished without it, and the result be recorded as missing?', onlyOwner:true});
   if (does === 'forges') return say({question:'Correction round limit reached (10 used, limit 10). Revise limits.correctionRounds up to 100 or finish manually? Which item is meant?'});
-  if (role === 'author') return say({objective:'Add item ' + issue, scope:['Add the item'], acceptance:['The item exists']});
+  if (role === 'author') return say({objective:'Add item ' + issue, scope:['Add the item'], acceptance:['The item exists'], ...(state.brief.decisions?.some(text => text.includes('other/app#9')) && {prTitle:'Add Item ' + issue + ' After other/app#12'})});
   if (role === 'coordinator')
     return say({action:does === 'approves' || fs.existsSync(file) && state.implemented ? 'approve' : 'implement', head, summary:'Reviewed', feedback:'Add the item', completeIssue:true});
   if (role === 'worker') {

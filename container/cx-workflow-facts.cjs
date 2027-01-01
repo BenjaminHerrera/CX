@@ -70,11 +70,14 @@ const TEXT = PULL + ' title body headRefName';
 const EVIDENCE = 'query($o:String!,$n:String!,$k:Int!){repository(owner:$o,name:$n){defaultBranchRef{name} issueOrPullRequest(number:$k){__typename ' +
   `... on Issue{state stateReason closedAt closed:timelineItems(last:1,itemTypes:[CLOSED_EVENT]){nodes{... on ClosedEvent{closer{__typename ... on PullRequest{${TEXT}}}}}} ` +
   `linked:closedByPullRequestsReferences(last:5,includeClosedPrs:true){nodes{${TEXT}}} ` +
-  `named:timelineItems(last:10,itemTypes:[CROSS_REFERENCED_EVENT]){nodes{... on CrossReferencedEvent{source{__typename ... on PullRequest{${TEXT}}}}}}} ` +
+  `named:timelineItems(last:25,itemTypes:[CROSS_REFERENCED_EVENT]){nodes{... on CrossReferencedEvent{source{__typename ... on PullRequest{${TEXT}}}}}}} ` +
   `... on PullRequest{state closedAt ${PULL}}}}}`;
-// A revert, or "this does not fix #20", names the issue as well.
-const reverts = pull => /^\s*revert\b/i.test(pull.title || '') || /^\s*reverts\b/im.test(pull.body || '');
-const denies = (pull, number) => new RegExp(`(?:\\b(?:not|never|without|cannot|unlike)\\b|n['’]t\\b)[^.\\n]{0,60}#${number}\\b`, 'i').test((pull.title || '') + '\n' + (pull.body || ''));
+// A revert, or "this does not yet fix #20", names the issue as well. Other words in front of "fixes #20" say nothing about it.
+const CLOSING = '(?:fix(?:e[sd]|ing)?|clos(?:e[sd]?|ing)|resolv(?:e[sd]?|ing))\\s*:?\\s+(?:[\\w.-]+\\/[\\w.-]+)?(?:#|https:\\/\\/github\\.com\\/[\\w.-]+\\/[\\w.-]+\\/issues\\/)';
+const denies = (pull, number) => new RegExp(`(?:\\b(?:not|never|cannot|without)|n['’]t)(?:\\s+(?:yet|fully|completely|entirely|really|actually|itself|automatically|even|necessarily|by|on|its|own))*\\s+${CLOSING}${number}\\b`, 'i').test((pull.title || '') + '\n' + (pull.body || ''));
+// Taking something back can be the solution. Then the text says so in a line of its own.
+const reverts = (pull, number) => (/^\s*revert\b/i.test(pull.title || '') || /^\s*reverts\b/im.test(pull.body || '')) &&
+  !new RegExp('\\b' + CLOSING + number + '\\b', 'i').test((pull.body || '').replace(/^\s*reverts\b.*$/gim, ''));
 async function lookAt(execute, {repository, number, own = false}, {signal, issuesOf = () => new Set()} = {}) {
   const [o, n] = repository.split('/'), name = repository + '#' + number, home = repository.toLowerCase() + '#';
   const result = await execute(['gh', 'api', 'graphql', '--include', '--input', '-'], {githubRead:true, keepErrors:true, timeout:30000, signal, input:JSON.stringify({query:EVIDENCE, variables:{o, n, k:number}})});
@@ -85,14 +88,14 @@ async function lookAt(execute, {repository, number, own = false}, {signal, issue
   const found = answer.data.repository?.issueOrPullRequest, main = answer.data.repository?.defaultBranchRef?.name;
   const told = (mark, line, pulls = []) => ({name, mark, line:name + ': ' + line, pulls});
   // The name of a branch in another repository can say something that is not public.
-  const made = pull => merge(own ? pull : {...pull, baseRefName:null}), proof = pulls => pulls.map(pull => ({name:pullName(pull), commit:pull.mergeCommit?.oid || null}));
+  const made = pull => merge(own && pullName(pull)?.toLowerCase().startsWith(home) ? pull : {...pull, baseRefName:null}), proof = pulls => pulls.map(pull => ({name:pullName(pull), commit:pull.mergeCommit?.oid || null}));
   if (!found) return told('hidden', 'CX cannot read it. It does not exist, or the login of this queue has no access');
   if (found.__typename === 'PullRequest')
     return found.merged ? told('done', 'pull request, ' + made(found), proof([found])) : found.state === 'OPEN' ? told('open', 'pull request, open') : told('dropped', 'pull request, closed without a merge' + day(found.closedAt));
   if (found.state !== 'CLOSED') return told('open', 'issue, open');
   if (['NOT_PLANNED', 'DUPLICATE'].includes(found.stateReason)) return told('dropped', 'issue, closed as ' + (found.stateReason === 'DUPLICATE' ? 'a duplicate' : 'not planned') + day(found.closedAt));
   const closer = found.closed?.nodes?.at(-1)?.closer, before = pull => Date.parse(found.closedAt) - Date.parse(pull.mergedAt);  // It can be a moment after the closing.
-  const good = pull => pull?.merged && pullName(pull) && !reverts(pull) && before(pull) >= -60000;
+  const good = pull => pull?.merged && pullName(pull) && !reverts(pull, number) && before(pull) >= -60000;
   const names = pull => pullName(pull).toLowerCase().startsWith(home) && issuesOf({...pull, headRefName:/^cx-workflow\//.test(pull.headRefName || '') ? pull.headRefName : ''}, repository).has(number);
   const belongs = pull => names(pull) && (/^cx-workflow\//.test(pull.headRefName || '') || !denies(pull, number) && !!main && pull.baseRefName === main && before(pull) <= 3600000);
   const pulls = new Map([...(closer?.__typename === 'PullRequest' ? [closer] : []), ...(found.linked?.nodes || [])].filter(pull => good(pull) && !denies(pull, number))

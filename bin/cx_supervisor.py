@@ -961,7 +961,7 @@ class Queue:
                 facts.pop()
                 left += 1
             held['final'] = (f'{text} (Added by CX, which looked on GitHub at {watched["at"]}: {"; ".join(facts + ([f"and {left} more, all merged" if facts else "all of them are merged"] if left else []))}.'
-                             + ('' if all(row['name'].lower().startswith(own) for row in found) else ' What belongs to another repository can be private: use it for the work, but do not write it into files, commits or comments.') + ')')
+                             + ('' if all(row['name'].lower().startswith(own) for row in found) else ' What belongs to another repository can be private: use it for the work, but do not write it into files, commits, titles or comments.') + ')')
         tries = held.get('tries', 0) + 1
         held.update(given=now, tries=tries, next=now + WAITS[min(tries + 1, len(WAITS) - 1)])
         self.answer(item, incident, question, held['final'], f'saved answer of the owner{", from a session" if held["by"] == "session" else ""}, after {", ".join(held["after"])}')
@@ -1526,8 +1526,9 @@ class Queue:
         names = lambda found: ', '.join(map(self.name, found[:15])) + (f' and {len(found) - 15} more' if len(found) > 15 else '')
         done = [item for item in items if item['state'] == 'done' and item['entry']['since'] > last['at']]
         asking = {incident['subject']: incident.get('asking') for incident in self.open('question')}
+        told = {incident['subject'] for incident in self.open('question') if incident.get('heldTold') or incident.get('cannot')}  # A saved answer that needs the owner
         stopped = [item for item in items if item['state'] in ('owner', 'unreadable', 'run-limit', 'paused') or item['state'] == 'recovery' and ((item['entry'].get('recovery') or {}).get('over') or not self.may_recover(item))
-                   or item['state'] == 'question' and item['row'].get('question') and not self.held(item) and decides(record['policy'], item['entry'], item['row']['question'], asking.get(item['subject']))[0] == 'owner']
+                   or item['state'] == 'question' and item['row'].get('question') and not (self.held(item) and item['subject'] not in told) and decides(record['policy'], item['entry'], item['row']['question'], asking.get(item['subject']))[0] == 'owner']
         failed = [item for item in items if item['state'] in ('failed', 'cancelled') and item['entry']['since'] > last['at']]
         moving = [item for item in items if item['state'] not in ENDED and item not in stopped]
         works = [item for item in moving if item['state'] != 'pending']
@@ -1612,7 +1613,9 @@ class Queue:
                   item['state'] == 'unreadable' and item['entry']['failures'] < 5]  # One failed look says nothing.
         moving = moving or bool((record.get('outage') or record.get('rest')) and record.get('alive'))  # It has its own message.
         # Something outside of this queue has its own time. What is in this queue counts for itself.
-        moving = moving or any(self.held(item) and not self.undone(item)[1] and not any(incident.get('heldTold') for incident in self.open('question') if incident['subject'] == item['subject']) for item in unfinished)
+        # One of them that is merged already is only waiting for the next look.
+        ahead = {item['issue'] for item in items if item['state'] == 'done' and now - item['entry'].get('since', 0) < IDLE}
+        moving = moving or any(self.held(item) and not self.undone(item)[1] - ahead and not any(incident.get('heldTold') for incident in self.open('question') if incident['subject'] == item['subject']) for item in unfinished)
         moving = moving or any(item['state'] == 'pending' and (self.moves_elsewhere(item) or item['entry'].get('resumes')) for item in unfinished)
         if not moving and not acting and (record.get('alive') or record['kind'] == 'workflows') and any(item['state'] in ('pending', 'queued') for item in unfinished):
             # The next issue starts, but not after any length of time.
@@ -1630,7 +1633,7 @@ class Queue:
                           unreadable='cannot be read', **{'run-limit': f'reached its time limit. To continue it, run {self.go_on(item)}', 'usage-limit': 'is at the usage limit of the account'})[item['state']]
             if item['state'] == 'question' and self.held(item):
                 names, inside = self.undone(item)
-                ends = {other['issue']: other['state'] for other in items if other['issue'] in inside and other['state'] in ENDED}
+                ends = {other['issue']: other['state'] for other in items if other['issue'] in inside and other['state'] in ENDED and other['state'] != 'done'}
                 reason = f'has a saved answer that waits for {", ".join(names)}' + ''.join(f'. But #{number} is {state}' for number, state in ends.items())
             known_already += bool(incident and incident.get('notice'))
             if incident and incident['actions'] and incident['actions'][-1]['ok'] is False:
@@ -2509,23 +2512,32 @@ def hold(store, data_home, cx, project, args, named, more=()):
             raise Problem('This queue has single workflows only. Only a queue of issues can wait for others')
         held = record.setdefault('held', {})
         asked = [incident for incident in record.get('incidents', []) if not incident.get('closed') and incident['kind'] == 'question' and incident.get('issue') == number]
-        if any(incident.get('doing') or incident.get('due') or (incident.get('answer') or {}).get('lost') for incident in asked):
-            raise Problem(f'CX has just given an answer to #{number} and does not know yet whether it arrived. Look at the queue again in ten minutes')
+        if any(incident.get('doing') for incident in asked):
+            raise Problem(f'CX is just giving an answer to #{number}. Look at the queue again in a minute')
+        unsure = any(incident.get('due') or (incident.get('answer') or {}).get('lost') for incident in asked)
+        if unsure and not args.withdraw:
+            raise Problem(f'CX has just given an answer to #{number} and does not know yet whether it arrived. Look at the queue again in ten minutes, or stop further tries with --answer {number} --withdraw')
 
         def again(result):
             """An assistant that is still asked, and an answer that waits for its next try, do not count any more."""
             for incident in asked:
                 incident.update(closed=time.time(), result=result, due=None)
                 incident.pop('notice', None)
+            for incident in record.get('incidents', []):  # What stands still now has another reason, and the owner hears about it.
+                if not incident.get('closed') and incident['kind'] == 'standstill':
+                    incident.update(closed=time.time(), result=result)
+                    incident.pop('notice', None)
         if args.withdraw:
-            if not held.get(str(number)) or held[str(number)].get('given'):
+            arrived = any(action['ok'] is True and action['at'] >= (held.get(str(number)) or {}).get('given', float('inf')) for incident in asked for action in incident['actions'])
+            if not held.get(str(number)) or arrived:
                 raise Problem(f'#{number} has no saved answer that still waits')
+            tried = held[str(number)].get('given')
             del held[str(number)]
             store.event(record, 'held-withdrawn', issue=number, by=by)
             record.setdefault('clocks', {})['next'] = 0
             again('The saved answer was withdrawn')
             store.write(f'{identity}.json', record)
-            return f'The saved answer for #{number} is withdrawn. Its question is open again.'
+            return f'The saved answer for #{number} is withdrawn. Its question is open again.' + (' CX had tried to give it, so an earlier try can still have arrived.' if tried else '')
         run = runner(cx, settings_of(store, record))
         queue = Queue(store, record, run, None)
         items = queue.rows()
@@ -2557,10 +2569,11 @@ def hold(store, data_home, cx, project, args, named, more=()):
                     found += waits_for.get(one, ())
         again('An answer was saved')
         held[str(number)] = dict(workflow=item['id'], question=question['id'], revision=question['revision'], text=text, after=after, by=by, at=time.time())
-        store.event(record, 'held', issue=number, by=by, question=question['id'], after=after, text=words(text, 300))
         knows = record.get('watch') is not None
         names = list(dict.fromkeys(name for value in held.values() for name in value['after']))[:20]
         request(run, record, dict(watch=names))
+        store.event(record, 'held', issue=number, by=by, question=question['id'], after=after, text=words(text, 300))
+        given_up = [f'#{entry["issue"]} is {entry["state"]} in this queue. CX gives the answer only if it is finished and closed all the same.' for entry in items if entry['issue'] in own_numbers(after, own) and entry['state'] in ('cancelled', 'failed')]
         record.update(watched=None, watchAsked=time.time(), watchFor=names)
         record.setdefault('clocks', {})['next'] = 0
         if args.from_session:  # The owner sees at once what was saved in their name.
@@ -2568,7 +2581,7 @@ def hold(store, data_home, cx, project, args, named, more=()):
                                                       f'{"is" if len(after) == 1 else "are"} merged and closed: "{words(text, 700)}" To take it back: cx workflows supervise {identity[:8]} --answer {number} --withdraw', owner=True)
         store.write(f'{identity}.json', record)
     return json.dumps(dict(id=identity, issue=number, question=question['id'], revision=question['revision'], waitsFor=after, saved=True,
-                           **({} if knows else dict(note='This queue still runs with an older CX version. It looks for these issues as soon as it runs with the new one. Usually, it moves by itself after the steps in progress. If it cannot, CX tells you.'))))
+                           **(dict(note=' '.join(given_up)) if given_up and knows else {}), **({} if knows else dict(note='This queue still runs with an older CX version. It looks for these issues as soon as it runs with the new one. Usually, it moves by itself after the steps in progress. If it cannot, CX tells you.'))))
 
 
 def docker(*arguments):
