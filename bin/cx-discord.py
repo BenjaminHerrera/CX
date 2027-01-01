@@ -22,8 +22,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import cx_update
+
 ROOT = Path(__file__).resolve().parent.parent
 CX = ROOT / 'bin' / 'cx'
+IMAGE = os.environ.get('CX_IMAGE') or 'local/codex-isolated:latest'
+RENEW = 75  # The exit of a bot that goes on with a new version
+RENEW_LOOK = float(os.environ.get('CX_RENEW_LOOK') or 20)
 USAGE = '''Usage: cx discord COMMAND
 
   setup                     Connect your own bot. Asks for its token
@@ -106,7 +111,7 @@ def version():
 def installed():
     build = hashlib.sha256()
     for name in ('cx', 'cx-discord.py', 'cx_discord_bot.py', 'cx_discord_text.py', 'cx_discord_net.py',
-                 'cx_discord_questions.py', 'cx_discord_terminal.py', 'cx_conversation.py', 'cx_open_session.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_workflows.py', 'cx_agent.py'):
+                 'cx_discord_questions.py', 'cx_discord_terminal.py', 'cx_conversation.py', 'cx_open_session.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_workflows.py', 'cx_agent.py', 'cx_update.py'):
         # A downgrade can remove a module that this process still has loaded.
         with contextlib.suppress(FileNotFoundError):
             build.update(hashlib.sha256((ROOT / 'bin' / name).read_bytes()).digest())
@@ -131,7 +136,7 @@ def warn_outdated(running):
         return
     print(f'Warning: Discord bot is outdated (running cx {running["version"]}, '
           f'build {running.get("build") or "unknown"}). Installed cx {current["version"]}, build {current["build"]}.')
-    print('Run cx discord stop followed by cx discord start.')
+    print('It starts again by itself as soon as no conversation works.' if running.get('renews') else 'Run cx discord stop followed by cx discord start.')
 
 
 def install_check(where, arguments, data_home):
@@ -534,6 +539,7 @@ async def serve(where, data_home, running):
     store, client = Store(where['root']), rest(token)
     bot = Bot(CX, data_home, client, config, store, known_secrets=known_secrets(data_home, token), log=log, cdn=os.environ.get('CX_DISCORD_CDN'))
     bot.outdated = lambda: installed() != running
+    bot.version = running['version']
     gateway = bot.gateway = Gateway(token, client, bot.event, log)
     bot.show_presence = gateway.show_presence
     ending = asyncio.Event()
@@ -541,13 +547,27 @@ async def serve(where, data_home, running):
     for number in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(number, ending.set)
 
+    async def renewing():
+        """Ends when an update is complete and the bot can start again without interrupting anybody."""
+        since, began = None, time.time()
+        while True:
+            await asyncio.sleep(RENEW_LOOK)
+            await asyncio.to_thread(cx_update.start_daily, data_home, IMAGE)
+            note = cx_update.read(cx_update.note_path(data_home))
+            if note.get('program') != str(ROOT) or note.get('at', 0) < began or not bot.outdated():
+                since = None
+                continue
+            since = since or time.monotonic()
+            if bot.at_rest(patient=time.monotonic() - since < 3600):
+                return
+
     async def control(reader, writer):
         answer = dict(ok=False)
         try:
             request = json.loads(await asyncio.wait_for(reader.readline(), 5))
             op = request.get('op')
             if op == 'status':
-                answer = dict(ok=True, connected=gateway.connected, ready=bot.ready.is_set(), pid=os.getpid(), **running, **bot.status())
+                answer = dict(ok=True, connected=gateway.connected, ready=bot.ready.is_set(), pid=os.getpid(), renews=True, **running, **bot.status())
             elif op == 'stop':
                 ending.set()
                 answer = dict(ok=True)
@@ -584,13 +604,16 @@ async def serve(where, data_home, running):
     server = await asyncio.start_unix_server(control, f'/proc/self/fd/{here}/control.sock')
     log(f'cx {running["version"]} bot starts with {len(config["projects"])} project(s)')
     tasks = [asyncio.create_task(work, name=name) for name, work in dict(
-        gateway=gateway.run(), menu=bot.menu_loop(), sweep=bot.sweep_loop(), look=bot.look_loop(), ring=bot.ring_loop(), presence=bot.presence_loop(), workflows=bot.workflow_loop(), timers=bot.timer_loop(),
+        gateway=gateway.run(), menu=bot.menu_loop(), sweep=bot.sweep_loop(), look=bot.look_loop(), ring=bot.ring_loop(), presence=bot.presence_loop(), workflows=bot.workflow_loop(), timers=bot.timer_loop(), renewing=renewing(),
         failed=bot.failed.wait(), ending=ending.wait()).items()]
     code = 0
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             error = bot.failure if task.get_name() == 'failed' else task.exception()
+            if task.get_name() == 'renewing' and not error:
+                log('starts again with the new version')
+                code = RENEW
             if error:
                 code = 2 if isinstance(error, Fatal) else 1  # systemd does not repeat a start that needs the owner.
                 log(f'stopped: {error}' if isinstance(error, Fatal) else f'stopped after an internal error in {task.get_name()}: {type(error).__name__}: {error}')
@@ -623,9 +646,12 @@ def run(where, arguments, data_home):
         raise Problem('The bot already runs on this computer') from None
     running = installed()
     lock.truncate(0)
-    lock.write(json.dumps(running))
+    lock.write(json.dumps(dict(running, renews=True)))
     lock.flush()
-    return asyncio.run(serve(where, data_home, running))
+    code = asyncio.run(serve(where, data_home, running))
+    if code == RENEW:  # The same process goes on with the new program, so systemd and the log keep it.
+        os.execv(sys.executable, [sys.executable, '-B', str(Path(__file__).resolve()), 'run', str(data_home)])
+    return code
 
 
 def tail(where, count):

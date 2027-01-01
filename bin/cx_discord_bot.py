@@ -34,6 +34,7 @@ import cx_discord_timer as clock
 import cx_handoff as handoff
 import cx_open_session as sessions
 import cx_supervisor as supervisor
+import cx_update
 from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, RpcRefused, claude_tokens, claude_words, close_notes, end_container, launches, local_workflows, match_launch, process_start, redact, session_container, shorten, terminals
 from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
 from cx_workflows import UUID, recovery_summary, displayed_claims, native_claim, private, projected_sessions, read_all_projections, start_message
@@ -51,6 +52,7 @@ TIMER_LOOK = 10            # How often the bot looks for due timers
 MOVE_STATUS = 6            # How soon the status returns to the end of the channel
 STOP_WAIT = 10             # Then the assistant is ended
 LOOK = 5                   # How soon work on the computer appears
+RENEW_TELL = 1800           # An open session that waits this long for a new version of CX gets a button
 RELINK = 10                # How soon a session that was opened again is joined
 RELINK_STABLE = 60         # A link that breaks sooner is tried less often
 PATIENCE = 45              # For posts that somebody waits for
@@ -1922,6 +1924,7 @@ class Bot:
         self.hidden = 0
         self.reasons, self.unadded = {}, {}
         self.outdated = lambda: False
+        self.version = None  # Of the running program. None says nothing about updates.
         self.accounts = []
 
     def set_aside(self):
@@ -3522,7 +3525,7 @@ class Bot:
         notes.extend(self.hidden_notes())
         with contextlib.suppress(OSError, UnicodeError):
             if self.outdated():
-                notes.append('⚠️ Bot outdated — run cx discord stop then cx discord start')
+                notes.append('🔄 CX was updated. The bot starts again by itself as soon as no conversation works')
         embed = dict(title='📦 Archived Conversations' if self.view['archived'] else '💬 Your Conversations', color=GREY if self.view['archived'] else BLUE,
                      description='\n\n'.join(lines)[:4000] or ('Nothing found.' if self.view['query'] else 'Nothing here yet. Tap **New** to start.'))
         if notes:
@@ -5037,6 +5040,76 @@ class Bot:
         self.store.save()
         return dict(ok=True, message=posted[0]['message'])
 
+    # Updates of CX
+
+    def at_rest(self, patient=True):
+        """Whether nobody notices when the bot starts again. What runs in a terminal goes on without it, so that cannot hold it up for ever."""
+        for channel, record in self.store.state['channels'].items():
+            talk = self.talks.get(channel)
+            if self.occupied(channel) and (patient or not (talk and talk.joined and not record.get('pending') and not talk.held and not talk.switching.locked())):
+                return False
+        return self.ready.is_set() and self.recovered.is_set()
+
+    async def tell_update(self):
+        """Once after each update, and once after an automatic one that failed."""
+        before, state = self.store.state.get('version'), cx_update.settings(self.data_home)
+        failed = state.get('failed') or {}
+        words = None
+        if self.version and before != self.version:
+            if before:
+                words = (f'🎉 **CX was updated** from {before} to {self.version}. Open sessions move to it as soon as they are idle.\n'
+                         f'What is new: <https://github.com/{cx_update.REPOSITORY}/releases/tag/v{self.version}>')
+            saved = dict(version=self.version)
+        elif failed.get('at') and failed['at'] != self.store.state.get('update_failed'):
+            words = (f'⚠️ **CX {failed.get("version")} could not be installed.** The old version stays in use, and nothing is broken.\n> '
+                     + text.escape(text.plain(redact(str(failed.get('reason')), self.secrets), 400))
+                     + ('\nIt does not try again by itself. Run `cx update` on your computer.' if failed.get('last') else '\nIt tries again tomorrow.'))
+            saved = dict(update_failed=failed['at'])
+        else:
+            return
+        board = await self.board() if words else None
+        if words and not (board and await self.post(board, words, forever=True)):
+            return  # The next look tries it again.
+        self.store.state.update(saved)
+        self.store.save()
+
+    async def tell_waiting(self):
+        """Offer the move to a session that is never idle."""
+        told = self.store.state.setdefault('renewals', {})
+        found = {}
+        for path in (self.data_home / 'conversations').glob('renew-*.json'):
+            note = cx_update.read(path)
+            key = f'{note.get("pid")}:{note.get("version")}'
+            if path.stem != f'renew-{note.get("pid")}' or not process_start(note['pid']) or time.time() - note.get('since', time.time()) < RENEW_TELL:
+                continue
+            channel = next((channel for channel, talk in self.talks.items() if talk.joined and talk.driver.container.endswith(f'-{note.get("launch")}')), None)
+            if channel:
+                found[key] = told.get(key)
+                if not found[key]:
+                    words = (f'🔄 **CX {note["version"]} is installed.** This session moves to it by itself when it is idle. It still waits because {text.escape(text.plain(redact(str(note.get("why")), self.secrets), 200))}.\n'
+                             'If it moves now, the conversation goes on, but commands in the background end.')
+                    card = await self.post(channel, words, components=[row(button('Move now', 'renew:' + key, 1), button('Later', 'renewlater:' + key))], forever=True)
+                    found[key] = dict(channel=channel, message=card['id']) if card else None
+        for key, card in told.items():
+            if card and key not in found:  # It has moved, or it was closed.
+                await self.edit(card['channel'], card['message'], f'🔄 This session no longer waits for CX {key.partition(":")[2]}.', [], forever=True)
+        now = {key: card for key, card in found.items() if card}
+        if now != told:
+            self.store.state['renewals'] = now
+            self.store.save()
+
+    async def on_renew(self, act, value):
+        pid, _, version = value.partition(':')
+        path = self.data_home / 'conversations' / f'renew-{int(pid)}.json'
+        if cx_update.read(path).get('version') != version:
+            await act.update(f'🔄 This session no longer waits for CX {text.escape(version)}.')
+            return
+        cx_update.write(path.with_suffix('.go'), dict(at=time.time()))
+        await act.update(f'🔄 The session moves to CX {text.escape(version)}. If the assistant still works, it finishes its answer first.')
+
+    async def on_renewlater(self, act, value):
+        await act.update('🔄 OK. The session moves by itself when it is idle.')
+
     async def queue_decision(self, request):
         """Put a question of a queue to the conversation that the owner named. It never ends a terminal and never waits here."""
         key, project = str(request.get('key'))[:300], str(request.get('project'))
@@ -5294,6 +5367,13 @@ class Bot:
                                           (issues, f'{issues} issue' + ('s' if issues != 1 else '') + ' in progress')) if count]
         return 'idle' if waiting else 'online', ' · '.join(words) or 'Ready'
 
+    async def look_at_updates(self):
+        try:
+            await self.tell_update()
+            await self.tell_waiting()
+        except (DriverError, DiscordError, RateLimited, Uncertain, ConnectionError, OSError, ValueError, KeyError, TypeError) as error:
+            self.log(f'update not shown: {type(error).__name__}')
+
     async def presence_loop(self):
         await self.ready.wait()
         shown = ('online', 'Ready')
@@ -5309,6 +5389,7 @@ class Bot:
         while True:
             await asyncio.sleep(30)
             self.spawn(self.sweep())
+            self.spawn(self.look_at_updates())
             if time.time() - self.listed > 300 and not (self.sync_job and not self.sync_job.done()):
                 self.spawn(self.refresh())
 

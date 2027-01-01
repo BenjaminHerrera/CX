@@ -377,6 +377,10 @@ class Renewal:
         if not self.wanted():
             return
         self.tidy()
+        asked = self.path().with_suffix('.go')
+        if asked.exists():  # A button in Discord
+            asked.unlink()
+            self.force = True
         why = self.blocked()
         if why is None:
             self.start('look')
@@ -385,7 +389,7 @@ class Renewal:
 
     def tidy(self):
         """A terminal that was killed leaves its note."""
-        for path in self.path().parent.glob('renew-*.json'):
+        for path in [*self.path().parent.glob('renew-*.json'), *self.path().parent.glob('renew-*.go')]:
             if not os.path.exists('/proc/' + path.stem.removeprefix('renew-')):
                 with contextlib.suppress(OSError):
                     path.unlink()
@@ -432,7 +436,9 @@ class Renewal:
         if task == 'look' and (answer.get('why') is None or self.force and not any(answer.get(name) for name in ('works', 'fixed', 'fresh', 'gone'))):
             self.moved = dict(version=self.note.get('version'), watches=answer.get('watches') or [])
             return self.start('move')
-        if self.force:
+        if self.force and answer.get('works'):
+            self.bridge.notice('This session moves to the new version as soon as the answer is complete.')
+        elif self.force:
             self.bridge.notice(f'This session stays on its version for now: {answer.get("why")}.')
             self.force = False
         self.wait(answer.get('why') or 'CX cannot check it')
@@ -446,7 +452,7 @@ class Renewal:
             with contextlib.suppress(OSError):
                 cx_update.write(self.path(), dict(since=self.waits, why=why, version=self.note.get('version'), pid=os.getpid(),
                                                   launch=self.bridge.local[1].pid if self.bridge.local else None))
-        if now - self.waits >= TELL and not self.told:
+        if now - self.waits >= TELL and not self.told and not self.force:
             self.told = True
             self.bridge.notice(f'CX {self.note.get("version")} is installed. This session moves to it when it is idle. Now: {why}. Ctrl-] u moves it at once.')
 
