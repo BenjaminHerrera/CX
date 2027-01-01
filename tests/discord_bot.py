@@ -8117,7 +8117,7 @@ class Commands(Case):
                 self.assertEqual(code, 0)
                 self.assertIn('running cx 9.9.9', warning)
                 self.assertIn('Installed cx ' + expected, warning)
-                self.assertIn('cx discord stop followed by cx discord start', warning)
+            self.assertIn('It starts again by itself as soon as no conversation works', warning)
             source.write_text(before)
         pid = int(shown.split('process ')[1].split(')')[0])
         for part in ('cmdline', 'environ'):

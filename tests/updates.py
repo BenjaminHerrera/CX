@@ -385,5 +385,247 @@ class Turns(unittest.TestCase):
         self.assertIsNone(cx_renew.codex_turn(self.path)['active'])
 
 
+class Terminal(unittest.TestCase):
+    """The part in the terminal, with a stand-in for the process that asks Docker."""
+    NOTE = dict(program=str(ROOT), image='test/image', version='3.0.1', id='sha256:' + 'b' * 64, at=1000)
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home)
+        (self.home / 'conversations').mkdir()
+        environment = mock.patch.dict(os.environ, dict(CX_IMAGE='test/image', CX_AGENT='codex', CX_ACCOUNT='work', CX_SESSION_CHILD='1', CX_SESSION_MENU='1',
+                                                       CX_WORKFLOW_CONTEXT='old', KEEP='yes'))
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('CX_RENEW', None)
+        state = mock.Mock(key=dict(agent='codex', id='ID', project='/project', account='work'),
+                          data=dict(generation='g', mounts=[['--add-dir', '/extra']], flags=[['--model', 'x'], ['missing', '--odd'], ['--search', None]]))
+        menu = mock.Mock(data_home=self.home, saved={}, opened=False)
+        item = (0, mock.Mock(pid=4711))
+        self.bridge = mock.Mock(menu=menu, local=item, binding=(state, 'g'), phone=None, returning=None, host='', pending=None, interactive=None, focus='local',
+                                escape=False, launcher=['/cx', '/project', 'the first task'], running=True, handoff_warning=None)
+        self.bridge.help.opened = self.bridge.terminal.pasting = False
+        self.bridge.delivery.owner = None
+        self.renewal = cx_renew.Renewal(self.bridge)
+        self.renewal.heard = 0
+        self.answers, self.started = {}, []
+        self.screen(typed=False)
+        self.renewal.start = self.fake
+        cx_update.write(self.home / 'installed.json', self.NOTE)
+
+    def screen(self, typed):
+        cells = [mock.Mock(data=data, dim=not typed and index > 1) for index, data in enumerate('› Ask Codex to do')]
+        self.bridge.terminal.display.pane.return_value.screen = mock.Mock(columns=len(cells), cursor=mock.Mock(x=2 if not typed else 9, y=0), buffer=[cells])
+
+    def fake(self, task):
+        """Answers like the real worker, without Docker."""
+        self.started.append((task, self.renewal.given()))
+        answer = json.dumps(self.answers.get(task, dict(why=None)))
+        program = (f'print({answer!r})' if task == 'look' else
+                   f'import sys; print("ready", flush=True); word = sys.stdin.readline().strip(); print({answer!r} if word == "go" else \'{{"why": "it is in use"}}\')')
+        real = cx_renew.subprocess.Popen
+        with mock.patch.object(cx_renew.subprocess, 'Popen', lambda _, **more: real([sys.executable, '-c', program], **more)):
+            cx_renew.Renewal.start(self.renewal, task)
+
+    def polls(self, until=lambda: False, seconds=5):
+        end = time.monotonic() + seconds
+        self.renewal.next = 0
+        while time.monotonic() < end and not until():
+            self.renewal.poll()
+            if not self.renewal.process and not self.renewal.holding and self.renewal.next > 0:
+                break
+            time.sleep(.01)
+
+    def note(self):
+        return cx_update.read(self.home / 'conversations' / f'renew-{os.getpid()}.json')
+
+    def tasks(self):
+        return [task for task, _ in self.started]
+
+    def test_an_idle_session_goes_on_in_the_new_program(self):
+        self.answers = dict(look=dict(why=None, watches=['node /usr/local/bin/cx-call wait abc']), move=dict(why=None, moved=True))
+        self.polls(lambda: self.renewal.holding and not self.renewal.process)
+        self.assertEqual(self.tasks(), ['look', 'move'])
+        self.assertTrue(self.renewal.hold())  # Keys would reach a container that ends.
+        given = self.started[0][1]
+        self.assertEqual((given['id'], given['pid'], given['generation'], given['program']), ('ID', 4711, 'g', False))
+        self.bridge.phone = self.bridge.binding[0]
+        self.assertTrue(self.renewal.parked())
+        self.assertFalse(self.bridge.running)
+        with mock.patch.object(cx_renew.os, 'execve') as execve:
+            self.renewal.succeed()
+        program, arguments, environment = execve.call_args.args
+        # The first task is never repeated, and the new launcher decides everything else anew.
+        self.assertEqual(arguments, ['/cx', '/project', '--agent', 'codex', '--account', 'work', '--add-dir', '/extra', '--', '--model', 'x', '--search', 'resume', 'ID'])
+        self.assertEqual((program, environment['KEEP']), ('/cx', 'yes'))
+        self.assertFalse([name for name in environment if name.startswith('CX_SESSION_') or name in ('CX_AGENT', 'CX_ACCOUNT', 'CX_WORKFLOW_CONTEXT')])
+        self.assertEqual(json.loads(environment['CX_RENEWED']), dict(version='3.0.1', watches=['node /usr/local/bin/cx-call wait abc']))
+
+    def test_ssh_keeps_its_connection(self):
+        self.bridge.host = 'somewhere'
+        self.answers = dict(move=dict(why=None, moved=True))
+        self.polls(lambda: self.renewal.holding and not self.renewal.process)
+        self.bridge.phone = self.bridge.binding[0]
+        self.renewal.parked()
+        self.bridge.request_return.assert_called_once_with()
+        self.assertTrue(self.bridge.running)
+        self.assertIsNone(self.renewal.successor)
+        notice, wake = self.renewal.words()
+        self.assertIn('CX was updated to 3.0.1', notice)
+        self.assertIsNone(wake)
+        self.bridge.phone = None
+        self.renewal.launched()
+        self.assertEqual(self.bridge.handoff_warning, 'This session now runs with CX 3.0.1.')
+        self.assertEqual(self.renewal.words(), (None, None))
+        self.polls()
+        self.assertEqual(self.tasks(), ['look', 'move'])  # It has this version now.
+        for name, value in (('pending', dict(token='x')), ('interactive', dict(ready=True)), ('focus', 'remote')):
+            with self.subTest(name), mock.patch.object(self.bridge, name, value):
+                self.assertEqual(self.renewal.blocked(), 'remote work is running')
+
+    def test_waiting_commands_are_named_to_the_assistant(self):
+        self.renewal.moved = dict(version='3.0.1', watches=['node /usr/local/bin/cx-call wait abc --for 3600', '/usr/bin/python3 -B /usr/local/bin/cx-watch file --path x'])
+        self.bridge.phone = mock.Mock()
+        wake = self.renewal.words()[1]
+        self.assertIn('`cx-call wait abc --for 3600`; `cx-watch file --path x`', wake)
+        self.assertTrue(wake.startswith('CX system message, not from the user'))
+
+    def test_what_keeps_a_session(self):
+        self.answers = dict(look=dict(why='a command runs in the background: npm run dev'))
+        self.polls()
+        self.assertEqual(self.tasks(), ['look'])
+        note = self.note()
+        self.assertEqual((note['why'], note['version'], note['pid'], note['launch']), ('a command runs in the background: npm run dev', '3.0.1', os.getpid(), 4711))
+        self.bridge.notice.assert_not_called()
+        self.renewal.waits -= cx_renew.TELL + 1
+        self.polls()
+        self.polls()
+        self.bridge.notice.assert_called_once()
+        self.assertIn('Ctrl-] u moves it at once', self.bridge.notice.call_args.args[0])
+        self.answers = dict(look=dict(done=True))
+        self.polls()
+        self.assertEqual(self.note(), {})
+        count = len(self.started)
+        self.polls()
+        self.assertEqual(len(self.started), count)
+
+    def test_typed_text_and_a_moving_screen(self):
+        self.renewal.key(self.bridge.local, b'h')
+        self.screen(typed=True)
+        self.polls()
+        self.assertEqual((self.tasks(), self.note()['why']), (['look'], 'there may be text in the input line'))
+        self.screen(typed=False)  # It was deleted again.
+        self.renewal.heard = time.time()
+        self.polls()
+        self.assertEqual((self.tasks(), self.note()['why']), (['look', 'look'], 'the assistant is working'))
+        self.renewal.heard = 0
+        self.screen(typed=True)
+        self.answers = dict(look=dict(why=None, began=time.time() + 5), move=dict(why=None, moved=True))  # It was sent.
+        self.polls(lambda: self.renewal.holding)
+        self.assertIsNone(self.renewal.typed)
+        self.assertEqual(self.tasks()[-1], 'move')
+        for keys, typed in ((b'\x1b[A', False), (b'\r', False), (b'\x7f', False), (b'x', True), ('ü'.encode(), True)):
+            self.renewal.typed = None
+            self.renewal.key(self.bridge.local, keys)
+            self.assertEqual(bool(self.renewal.typed), typed, keys)
+
+    def test_typing_in_the_last_moment_stops_the_move(self):
+        self.answers = dict(move=dict(why=None, moved=True))
+        original = self.renewal.unsettled
+        self.renewal.unsettled = lambda: 'there may be text in the input line' if self.renewal.task == 'move' else original()
+        self.polls()
+        self.assertEqual(self.tasks(), ['look', 'move'])
+        self.assertFalse(self.renewal.holding)
+        self.assertEqual(self.note()['why'], 'it is in use')
+
+    def test_at_once(self):
+        self.answers = dict(look=dict(why='a command runs in the background: x'), move=dict(why='a command runs in the background: x', moved=True))
+        self.renewal.key(self.bridge.local, b'h')
+        self.renewal.now()
+        self.polls(lambda: self.renewal.holding)
+        self.assertEqual([(task, given['force']) for task, given in self.started], [('look', True), ('move', True)])
+
+    def test_a_button_in_discord(self):
+        self.answers = dict(look=dict(why='the assistant is working', works=True))
+        path = self.home / 'conversations' / f'renew-{os.getpid()}.go'
+        path.write_text('{}')
+        self.polls()
+        self.assertFalse(path.exists())
+        self.assertTrue(self.renewal.force)  # An answer is never cut off. It goes on after it.
+        self.answers = dict(look=dict(why='a command runs in the background: x'), move=dict(moved=True))
+        self.polls(lambda: self.renewal.holding)
+        self.assertEqual(self.tasks(), ['look', 'look', 'move'])
+
+    def test_when_nothing_is_to_be_done(self):
+        other = lambda **values: cx_update.write(self.home / 'installed.json', {**self.NOTE, **values})
+        for values in (dict(program='/other'), dict(image='other/image')):  # Another installation
+            other(**values)
+            self.polls()
+        other()
+        cx_update.change(self.home, sessions=False)
+        self.polls()
+        cx_update.change(self.home, sessions=True)
+        with mock.patch.dict(os.environ, CX_RENEW='0'):
+            self.polls()
+        for target, name, value in ((self.bridge, 'phone', mock.Mock()), (self.bridge, 'local', None), (self.bridge, 'binding', None), (self.bridge.menu, 'saved', dict(a=1)),
+                                    (self.bridge.menu, 'opened', True), (self.bridge.delivery, 'owner', object())):
+            with self.subTest(name), mock.patch.object(target, name, value):
+                self.polls()
+        self.assertEqual(self.started, [])
+
+    def test_notes_of_killed_terminals(self):
+        folder = self.home / 'conversations'
+        (folder / 'renew-999999999.json').write_text('{}')
+        (folder / 'renew-999999999.go').write_text('{}')
+        self.answers = dict(look=dict(done=True))
+        self.polls()
+        self.assertEqual(list(folder.iterdir()), [])
+
+
+class Look(unittest.TestCase):
+    """What the process beside the terminal finds out."""
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home)
+        cx_update.write(self.home / 'installed.json', dict(id='sha256:new'))
+        self.state = mock.Mock(key=dict(id='ID'), data=dict(generation='g'))
+        self.state.marker.exists.return_value = False
+        self.turn = dict(active=False, began=5, planned=False)
+        self.tasks = []
+        self.given = dict(agent='claude', id='ID', pid=1, started=2, generation='g', program=False, pending=False)
+        self.workflows, self.portable, self.helpers, self.image = [], None, False, 'sha256:old'
+
+    def look(self, **given):
+        import cx_conversation
+        import cx_handoff
+        with (mock.patch.object(cx_conversation, 'session_container', lambda *_: 'cx-2-1'), mock.patch.object(cx_conversation, 'local_workflows', lambda *_: self.workflows),
+              mock.patch.object(cx_handoff, 'transcript', lambda *_: Path('x')), mock.patch.object(cx_renew, 'find', lambda *_: self.state),
+              mock.patch.object(cx_renew, 'claude_turn', lambda *_: self.turn), mock.patch.object(cx_renew, 'portable', lambda *_: self.portable),
+              mock.patch.object(cx_renew, 'helpers', lambda *_: self.helpers), mock.patch.object(cx_renew, 'container_tasks', lambda *_: dict(tasks=self.tasks)),
+              mock.patch.object(cx_update, 'docker', lambda *_: subprocess.CompletedProcess([], 0, self.image + '\n', ''))):
+            return cx_renew.inspect(self.home, {**self.given, **given})
+
+    def test_reasons(self):
+        self.assertIsNone(self.look()['why'])
+        self.tasks = [dict(kind='watch', command='cx-call wait a')]
+        self.assertEqual((self.look()['why'], self.look()['watches']), (None, ['cx-call wait a']))
+        self.tasks.append(dict(kind='command', command='npm run dev'))
+        self.assertIn('npm run dev', self.look()['why'])
+        self.tasks = None
+        self.assertIn('cannot see', self.look()['why'])
+        self.tasks = []
+        for name, value, words in (('workflows', ['Issue 5 (abc, worker)'], 'a workflow runs in it: Issue 5'), ('workflows', None, 'cannot see whether a workflow'),
+                                   ('helpers', True, 'another assistant works'), ('portable', 'it was started with an option', 'option'),
+                                   ('turn', dict(active=True, began=1), 'the assistant is working'), ('turn', dict(active=None, began=None), 'the assistant is working'),
+                                   ('turn', dict(active=False, began=1, planned=True), 'planned to wake up')):
+            before = getattr(self, name)
+            setattr(self, name, value)
+            self.assertIn(words, self.look()['why'])
+            setattr(self, name, before)
+        self.image = 'sha256:new'
+        self.assertEqual(self.look(), dict(done=True))
+        self.assertIsNone(self.look(program=True)['why'])  # Only the program outside the container is new.
+
+
 if __name__ == '__main__':
     unittest.main()

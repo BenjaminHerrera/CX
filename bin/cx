@@ -32,7 +32,7 @@ Usage:
   cx workflows remove ID [--yes] [--end-running] [--discard ITEM]...
   cx sessions select [PROJECT] [--agent codex|claude --account NAME]
   cx calls [list | read CODE | end CODE|--all | off | on]
-  cx update [--check | --auto on|off]
+  cx update [--check | --auto on|off | --sessions on|off]
   cx discord setup|start|stop|status|enable|disable|logs
   cx discord add PROJECT | remove PROJECT | projects | appearance | join [on|off]
   cx workflows issue NN [--project DIR [--repository DIR]] [--add-dir DIR] [--cli CLI --account NAME] [preset flags] --authorize [--background]

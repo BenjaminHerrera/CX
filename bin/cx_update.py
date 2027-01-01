@@ -28,6 +28,8 @@ LARGEST = 64 * 1024 * 1024
 USAGE = '''Usage: cx update                 Install the newest release
        cx update --check         Only say whether there is one
        cx update --auto on|off   Look once a day and install a new release by itself (default: off)
+       cx update --sessions on|off
+                                 Whether open sessions move to an installed version by themselves (default: on)
 
 Open sessions and the Discord bot move to the new version as soon as they are idle.'''
 
@@ -307,6 +309,12 @@ def main(arguments):
                 prefix()
             change(home, auto=rest[1] == 'on', checked=None, tried={})
         print('CX looks for a new release once a day and installs it by itself.' if settings(home).get('auto') is True else 'CX installs new releases only when you run cx update.')
+    elif len(rest) in (1, 2) and rest[0] == '--sessions':
+        if len(rest) == 2:
+            if rest[1] not in ('on', 'off'):
+                raise Problem('Use cx update --sessions on or cx update --sessions off.')
+            change(home, sessions=rest[1] == 'on')
+        print('Open sessions stay on their version until you press Ctrl-] u or open them again.' if settings(home).get('sessions') is False else 'Open sessions move to an installed version as soon as they are idle.')
     elif not rest:
         place = prefix()
         with alone(home):
