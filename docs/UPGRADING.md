@@ -26,13 +26,14 @@ say what to do instead.
 
 | What | How it gets the new version |
 |---|---|
-| A session in a terminal | Its container ends, and the same conversation goes on in the same terminal, with your options, folders and the files in `/tmp`. With SSH, the connection and the remote shell stay |
+| A session in a terminal | Its container ends, and the same conversation goes on in the same terminal, with your options, folders and the files in `/tmp`. Links and empty folders in `/tmp` are not kept. With SSH, the connection and the remote shell stay |
 | The Discord bot | Starts again between two answers |
 | A [queue](WORKFLOWS.md#keep-a-queue-moving) | Each issue ends its step first |
 | A single workflow | Keeps the version that it started with |
 
 **A session never moves while it would lose something:** an answer in progress, an open question, text that you
-have typed and not sent, a command or an assistant in the background, a workflow in this container, or remote work.
+have typed and not sent, a command or an assistant in the background, a planned wake-up, a workflow in this container, remote work, or
+new settings in the home folder of the container, such as a `git config --global` or a login that you made inside the session.
 It waits, and after ten minutes says why. Commands that only wait, `cx-call wait` and `cx-watch`, do not hold it up. They end, and
 the assistant gets one message to start them again.
 

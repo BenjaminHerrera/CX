@@ -1993,9 +1993,29 @@ class Decisions(Case):
         states = dict(at='2027-01-01T06:36Z', states=['me/other#20: issue, closed as completed on 2026-12-31', 'me/other#21: issue, open'])
         world.set(1, 'blocked', 'blocked', questions=1, question=dict(number=1, text='Are both prerequisites closed?', states=states))
         self.look(1)
-        self.assertIn('CX looked this up on GitHub at 2027-01-01T06:36Z. These are facts about what the question or the issue names, no approval of anything:\n'
+        self.assertIn('CX looked this up on GitHub at 2027-01-01T06:36Z. These are facts about what the question or the issue names, no approval of anything. '
+                      'Do not repeat commits or pull requests of other repositories in your reply, because it can become public:\n'
                       '- me/other#20: issue, closed as completed on 2026-12-31\n- me/other#21: issue, open\n', texts[0])
         self.assertLess(texts[0].index('> Are both'), texts[0].index('CX looked this up'))
+        # The bot passes on 12,000 characters. The line that asks for the decision counts more than the facts.
+        self.record['policy']['guidance'] = 'x' * 7900
+        states['states'] = [f'me/other#{number}: issue, closed as completed' + ' y' * 150 for number in range(20)]
+        world.set(1, 'blocked', 'blocked', questions=2, question=dict(number=2, text='And these?', states=states))
+        self.look(1, 2)
+        self.assertLess(len(texts[-1]), 12000)
+        self.assertRegex(texts[-1], r'"ANSWER [0-9a-f]{6}: " and your decision')
+        self.assertIn('me/other#0: issue', texts[-1])
+
+    def test_a_decision_does_not_publish_what_only_github_knows(self):
+        commit = 'ab' * 20
+        states = dict(at='2027-01-01T06:36Z', states=[f'me/private#20: issue, closed as completed on 2026-12-31 by pull request me/private#49, which was merged on 2026-12-31 into main (commit {commit})',
+                                                      f'#7: issue, closed as completed by pull request #8, which was merged (commit {"cd" * 20})'])
+        world, asked = self.decided(1)
+        world.decision = lambda values: dict(ok=True, state='answered', text=re.search(r'ANSWER [0-9a-f]{6}: ', values['text'])[0]
+                                             + f'Yes. me/private#20 was closed by me/private#49 (https://github.com/me/private/pull/49) with {commit[:9]}, and #7 by #8 with {"cd" * 5}.')
+        world.set(1, 'blocked', 'blocked', questions=1, question=dict(number=1, text='Are both closed?', states=states))
+        self.look(1, 2)
+        self.assertEqual(world.log[0][2], f'Yes. me/private#20 was closed by (a pull request) ((a pull request)) with (a commit), and #7 by #8 with {"cd" * 5}.')
 
     def test_what_the_owner_has_already_written(self):
         """The real case (#174): the rule of an issue and the guidance answered the question, and it still went to the owner."""
@@ -3023,19 +3043,30 @@ class Records(Case):
         record = self.store.read(f'{BATCH}.json')
         self.assertEqual((record['tier'], record['incidents']), ('marathon', []))
         # A number of rounds that somebody set once counts more than a tier. Nobody noticed that before.
-        answers = dict(fixedRounds=25, **{'9': dict(ok=True, when='from its next step on')})
-        self.assertEqual(cx('--limits', 'marathon'), f'CX has given the queue {BATCH[:8]} Marathon limits. #9 uses them from its next step on.\nThe 25 correction rounds stay, '
+        answers = dict(fixedRounds=dict(issues=[], rounds=25), **{'9': dict(ok=True, when='from its next step on', fixed=25)})
+        self.assertEqual(cx('--limits', 'marathon'), f'CX has given the queue {BATCH[:8]} Marathon limits. #9 uses them from its next step on.\nThe limit of 25 correction rounds stays, '
                          f'because somebody has set this number. To use what the limits allow: cx workflows supervise {BATCH[:8]} --max-rounds tier')
-        self.assertIn('has given #9 Extended limits', cx('--limits-for', '9=extended'))  # Alone, it ended in an error before.
-        answers = {'9': dict(ok=True, when='from its next step on')}
+        said = cx('--limits-for', '9=extended')  # Alone, it ended in an error before.
+        self.assertIn('has given #9 Extended limits', said)
+        self.assertIn('\n#9: The limit of 25 correction rounds stays', said)
+        answers = {'9': dict(ok=True, when='from its next step on'), 'rounds': 'tier'}
         self.assertEqual(cx('--max-rounds', 'tier'), f'CX has given the queue {BATCH[:8]} as many correction rounds as its limits allow. #9 uses them from its next step on.')
         self.assertEqual(asked[0]['limits'], dict(rounds='tier', issues={}))
         self.assertEqual(self.store.read(f'{BATCH}.json')['tier'], 'marathon')
+        answers['rounds'] = 60
         self.assertIn('60 correction rounds', cx('--max-rounds', '60'))
         self.assertEqual(asked[0]['limits'], dict(rounds=60, issues={}))
+        # Right after an update, the batch can still be an older one. It does not say that it has taken the number.
+        del answers['rounds']
+        with self.assertRaisesRegex(supervisor.Problem, 'older CX version, which cannot change the number of correction rounds. It has taken the other limits'):
+            cx('--limits', 'marathon', '--max-rounds', 'tier')
+        answers = dict(error='Unknown limits')
+        with self.assertRaisesRegex(supervisor.Problem, 'older CX version, which cannot change the limits in this way'):
+            cx('--max-rounds', '60')
         for wrong in ('0', '101', 'many', '1.5'):
             with self.assertRaisesRegex(supervisor.Problem, 'Use --max-rounds with a number from 1 to 100, or with tier'):
                 cx('--max-rounds', wrong)
+        answers = {'9': dict(ok=True, when='from its next step on')}
         cx('--limits', 'standard', '--from-session')
         self.assertIn('has given the queue', self.store.read(f'{BATCH}.json')['incidents'][-1]['notice']['text'])
         self.assertEqual(cx('--tokens-per-day', '50M'), f'The queue {BATCH[:8]} uses at most 50.0 million tokens on one day.')

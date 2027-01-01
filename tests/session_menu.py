@@ -1125,12 +1125,12 @@ class WorkflowMenuTests(unittest.TestCase):
         name = lambda number: f'{number:08}-2222-4222-8222-222222222222'
         issue = lambda number, status, **more: dict(dict(id=name(number), platform='codex', title=f'#{number} Task', status=status, batchId=batch, context='c', updated=now,
                                                          sessions=[dict(agent='codex', id=name(number+50), role='coordinator')]), **more)
-        menu.workflows = [issue(35, 'running'), issue(38, 'waiting'), issue(39, 'waiting'), issue(37, 'completed', unread=True), issue(36, 'completed'),
+        menu.workflows = [issue(35, 'ready', action='a'), issue(38, 'waiting'), issue(39, 'ready'), issue(37, 'completed', unread=True), issue(36, 'completed'),
                           issue(34, 'cancelled', unread=True, updated=now-90000), issue(9, 'completed', batchId=None, title='Single', unread=True)]
         menu.replace([])
         names = lambda: [menu.display_name(row) for row in menu.rows]
         # A read notice, or one that is a day old, does not keep an ended workflow here.
-        self.assertEqual(names(), ['Queue aaaaaaaa · #35 Task in progress · 2 more open · 1 ended', '[CX-WORKFLOW] Single'])
+        self.assertEqual(names(), ['Queue aaaaaaaa · #35 Task in progress · 2 waiting · 1 ended', '[CX-WORKFLOW] Single'])
         self.assertTrue(menu.rows[0]['unread'])
         menu.cursor = 0
         menu.request.reset_mock()
@@ -1151,6 +1151,11 @@ class WorkflowMenuTests(unittest.TestCase):
         menu.workflows[1]['status'] = 'needs-recovery'
         menu.replace([])
         self.assertIn('#38 Task needs a look · #35 Task in progress', names()[0])
+        # Only the step says that an issue works, and a paused one does not.
+        menu.workflows[0].update(action=None, status='paused')
+        menu.workflows[2]['action'] = 'b'
+        menu.replace([])
+        self.assertIn('#38 Task needs a look · #39 Task in progress · 1 paused · 1 ended', names()[0])
         menu.status_filter = 'All'
         menu.replace([])
         self.assertIn('3 ended', names()[0])
@@ -1170,6 +1175,13 @@ class WorkflowMenuTests(unittest.TestCase):
         self.assertEqual((again.status_filter, again.sort, again.dense, again.workflows_filter), ('Archived', 'Updated', False, 'All'))
         file = menu.data_home / 'menu.json'
         self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+        # CX showed the archived ones itself, because there are no others. That is no choice.
+        again.status_filter, again.automatic, again.control = 'Archived', True, 'sort'
+        again.change_option(1)
+        self.assertEqual(type(menu)(self.bridge).status_filter, 'Active')
+        again.control = 'status'
+        again.change_option(1)
+        self.assertEqual(type(menu)(self.bridge).status_filter, 'All')
         for text in ('{"sort": "odd", "status_filter": ["x"], "dense": "yes", "cli_filter": "Codex"}', 'no json', '[]'):
             file.write_text(text)
             again = type(menu)(self.bridge)

@@ -296,7 +296,7 @@ try {
     assert.equal(child(18).implemented, undefined);
     // Whoever answers it cannot look on GitHub, so CX has done it. Nothing of that is public.
     const {states} = child(18).question.states;
-    assert.match(states[0], /^\S+#2: issue, (open|closed as completed on 2027-01-01, not by a pull request itself)$/);
+    assert.match(states[0], /^#2: issue, (open|closed as completed on 2027-01-01\. GitHub names no pull request that closed it)$/);
     assert.match(states[1], /^other\/app#5: CX cannot read it\./);
     assert.ok(!JSON.stringify(github.comments ?? '').includes('CX cannot read it'));
     // The words of a limit in a question of an assistant do not continue anything.

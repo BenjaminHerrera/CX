@@ -1882,6 +1882,11 @@ await test('another tier keeps approvals and continues only what stopped at a li
  // Who then writes a number into the brief of this issue means this issue.
  Object.assign(works,{status:'paused'});delete works.dispatch;workflow.reviseState(works,{...structuredClone(works.brief),limits:{...works.brief.limits,correctionRounds:40}});
  tell();assert.deepEqual([works.rounds,correctionLimit(works)],[undefined,40]);
+ // A number that changes nothing is noted all the same. Otherwise it would count after the brief that came later.
+ const noted=put(make({correctionRounds:10},{status:'paused',preset:plan(10,'preset')}));
+ assert.equal(changeTier(noted,'standard',undefined,{rounds:10,roundsMark:9}),'nothing to change');assert.equal(read(noted).chosenRounds,9);
+ // At such a number, a new brief with the same number helps nobody.
+ assert.match(workflow.limitMessage({...make({correctionRounds:100}),corrections:60,rounds:60}),/^Correction round limit reached \(60 used, limit 60\)\. This number was set for the queue\. Allow more with cx workflows supervise QUEUE --max-rounds N/);
  assert.deepEqual(workflow.choiceFor({shared:[],rounds:{value:5,mark:1}},7),{rounds:5,roundsMark:1});
  // Words alone are never a limit in a question of this version.
  const forged=blocked('Correction round limit reached (10 used, limit 10).',{corrections:10});workflow.save(forged);
