@@ -151,7 +151,9 @@ if [[ -d "$program" ]]; then
 fi
 mv -- "$staging" "$program"
 ln -sfn -- ../share/cx/program/bin/cx "$launcher"
-if [[ "$keep_backups" != all ]]; then prune_backups; fi
+printf '%s\n' "$prefix" >"$program/.cx-prefix"
+# The new version is in place. An old backup that cannot be deleted is no reason to fail.
+if [[ "$keep_backups" != all ]]; then prune_backups || printf 'install: an old backup could not be removed from %s\n' "$install_root" >&2; fi
 printf 'Installed cx %s at %s\n' "$(cat "$program/VERSION")" "$launcher"
 case ":$PATH:" in
     *":$prefix/bin:"*) ;;

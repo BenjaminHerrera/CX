@@ -2703,6 +2703,7 @@ async function reviewCompletion(state, backend, signal, turn = ask, executeGit =
     state.error = incomplete(state,state.decisions);
   }
   journal(state,'action-complete',{id:state.active.id, head, status:state.status});
+  await addStates(state,signal);
   state.active = null;
   save(state);
 }
@@ -2716,7 +2717,7 @@ function workflowHeads(state) {
 function limitMessage(state) {
   const limit = correctionLimit(state);
   return 'Correction round limit reached (' + state.corrections + ' used, limit ' + limit + '). ' +
-    (Math.max(state.corrections,limit) < TIERS.marathon.correctionRounds ? 'Revise limits.correctionRounds up to ' + TIERS.marathon.correctionRounds + ' or finish manually?' : 'Review and finish the remaining work manually?');
+    (Number.isInteger(state.rounds) ? 'This number was set for the queue. Allow more with cx workflows supervise QUEUE --max-rounds N, or with --max-rounds tier, or finish manually?' : Math.max(state.corrections,limit) < TIERS.marathon.correctionRounds ? 'Revise limits.correctionRounds up to ' + TIERS.marathon.correctionRounds + ' or finish manually?' : 'Review and finish the remaining work manually?');
 }
 
 function correctionLimit(state, tier = tierOf(state), rounds = state.rounds) {
@@ -2790,10 +2791,11 @@ function changeTier(id, tier, mark, more = {}) {
   let state = read(id);
   const other = more.rounds && more.roundsMark !== state.chosenRounds, rounds = other ? more.rounds : state.rounds;
   if (['completed','cancelled','failed'].includes(state.status)) throw Error('It has ended already');
-  if (tier === tierOf(state) && correctionLimit(state,tier,rounds) === correctionLimit(state) && !goesOnWith(state,tier,rounds)) return 'nothing to change';
+  const same = tier === tierOf(state) && correctionLimit(state,tier,rounds) === correctionLimit(state) && !goesOnWith(state,tier,rounds);
+  if (same && !other) return 'nothing to change';
   assertIdentity(state);
   // The queue tells an issue that works between two steps.
-  if (liveConsumer(path.join(location(id),'consumer.lock'), state) || state.active || state.github?.intent) return 'from its next step on';
+  if (liveConsumer(path.join(location(id),'consumer.lock'), state) || state.active || state.github?.intent) return same ? 'nothing to change' : 'from its next step on';
   const lease = claimConsumer(id);
   try {
     state = read(id);
@@ -2803,6 +2805,7 @@ function changeTier(id, tier, mark, more = {}) {
     takeRounds(state, more);
     if (mark) state.chosenTier = mark;
     takeTier(state, tier);
+    if (same) return 'nothing to change';  // Only the choice is noted, so that it does not count again after a new brief.
     if (!goesOn) return state.status === 'blocked' ? 'after its question is answered' : 'when it goes on';
     // As with a new brief that only raises this limit: the same commit gets a new review, and the work goes on from there.
     reviseState(state, structuredClone(state.brief));
@@ -2845,11 +2848,10 @@ async function githubStates(state, texts, signal) {
 }
 // A question often only asks whether something else is finished. Whoever answers it cannot look.
 async function addStates(state, signal) {
-  if (state.status !== 'blocked' || !state.question || state.question.states) return;
+  if (state.status !== 'blocked' || state.question?.states) return;
+  trackQuestion(state);  // Before it is saved. As soon as others can see the question, somebody may answer it.
   const found = await githubStates(state, [state.question.text, ...namedByIssue(state)], signal);
-  if (!found || state.status !== 'blocked') return;
-  state.question.states = found;
-  save(state);
+  if (found) state.question.states = found;
 }
 async function prepareIssue(state, backend, signal) {
   const {id, preset: progress} = state;
@@ -2894,7 +2896,7 @@ async function prepareIssue(state, backend, signal) {
     if (git(state.worktree, ['rev-parse','HEAD']) !== state.base || git(state.worktree, ['status','--porcelain']))
       throw Error('Worktree changed during issue planning');
     try {
-      state.brief = validateBrief(preset.authoredBrief(state.brief, response));
+      state.brief = validateBrief(preset.authoredBrief(state.brief, known ? JSON.parse(facts.hide(JSON.stringify(response ?? null), known)) : response));
     } catch (error) {
       state.status = 'blocked';
       state.error = redact(error.message).slice(0, 1000);
@@ -2902,6 +2904,7 @@ async function prepareIssue(state, backend, signal) {
       state.onlyOwner = planningQuestion && response.onlyOwner === true;
       explainBlockedReview(state, null, {planningQuestion});
       journal(state, 'issue-question', {question: state.error});
+      await addStates(state, signal);
       state.active = null;
       save(state);
       return;
@@ -3350,7 +3353,7 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
       if (state.status !== 'ready') return state;
     }
     while (state.preset && !state.preset.posted && !stop.signal.aborted) {
-      try { await prepareIssue(state, backend, stop.signal); await addStates(state, stop.signal); }
+      try { await prepareIssue(state, backend, stop.signal); }
       catch (error) { if (!await again(error)) throw error; continue; }
       if (state.status !== 'ready') return state;
     }
@@ -3655,8 +3658,8 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
           if (state.noteSeen) { delete state.reviewNote; delete state.noteSeen; }
         }
         if (state.active) journal(state,'action-complete',{id:state.active.id,head:git(state.worktree,['rev-parse','HEAD']),status:state.status});
-        state.active=null;if(state.status==='blocked')state.atLimit??=null;save(state);
-        await addStates(state,childController.signal);
+        if(state.status==='blocked'){state.atLimit??=null;await addStates(state,childController.signal);}
+        state.active=null;save(state);
       } finally {clearInterval(poll);childController=undefined;}
     } catch (error) { if (!await again(error)) throw error; }
     if(stop.signal.aborted && !terminal.has(state.status)){
@@ -4394,12 +4397,19 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
       }
       // A number that somebody set once still counts with a higher tier. Nobody would notice before an issue stops there.
       const fixed = Number(batch.shared.findLast(option => option.startsWith('--max-rounds='))?.slice(13));
-      if (tier !== undefined && rounds === undefined && fixed < TIERS[tier].correctionRounds) results.fixedRounds = fixed;
+      if (rounds === undefined && (tier !== undefined && fixed < TIERS[tier].correctionRounds || single.some(row => !batch.plan.find(other => other.issue === row.issue)?.workflowId && fixed < TIERS[row.tier].correctionRounds)))
+        results.fixedRounds = {issues:tier !== undefined ? [] : single.map(row => row.issue), rounds:fixed};
+      if (rounds !== undefined) results.rounds = rounds;  // An older version does not say this, because it does not know it.
       for (const row of single) marks[row.issue] = mark;
       for (const row of batch.plan) {
         const chosen = choiceFor(batch, row.issue);
         if (!row.workflowId || settled(row) || tier === undefined && rounds === undefined && !single.some(other => other.issue === row.issue)) continue;
-        try { const now = chosen.tier ?? tierOf(read(row.workflowId)); results[row.issue] = {ok:true, tier:now, when:changeTier(row.workflowId, now, chosen.mark, chosen)}; }
+        try {
+          // A brief can have another tier since the last choice for the queue. That one counts once.
+          const child = read(row.workflowId), now = chosen.mark && chosen.mark !== child.chosenTier ? chosen.tier : tierOf(child);
+          const left = correctionLimit(child, now, chosen.rounds && chosen.roundsMark !== child.chosenRounds ? chosen.rounds : child.rounds);
+          results[row.issue] = {ok:true, tier:now, when:changeTier(row.workflowId, now, chosen.mark, chosen), ...(rounds === undefined && left < TIERS[now].correctionRounds && {fixed:left})};
+        }
         catch (error) { results[row.issue] = {ok:false, error:redact(error.message).slice(0,400)}; }
       }
       for (const {issue, tier:chosen} of single) results[issue] ||= {ok:true, tier:chosen, when:'at its start'};

@@ -558,7 +558,7 @@ async def serve(where, data_home, running):
                 since = None
                 continue
             since = since or time.monotonic()
-            if bot.at_rest(patient=time.monotonic() - since < 3600):
+            if await bot.at_rest(patient=time.monotonic() - since < 3600):
                 return
 
     async def control(reader, writer):

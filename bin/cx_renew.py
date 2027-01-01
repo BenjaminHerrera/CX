@@ -19,6 +19,7 @@ import cx_update
 
 ROOT = Path(__file__).resolve().parents[1]
 LOOK = 15        # Seconds between two looks at the note of the installation
+IMAGE = os.environ.get('CX_IMAGE') or 'local/codex-isolated:latest'
 QUIET = 20       # An assistant that works repaints its screen all the time.
 TELL = 600       # After this time, an open session says why it still waits.
 TAIL = 4 * 1024 * 1024
@@ -69,10 +70,9 @@ def codex_turn(path):
     return dict(active=None if ended is None else False, began=None, ended=ended)
 
 
-def claude_turn(path, since=0):
+def claude_turn(path):
     """Claude writes no end of a turn. The reason why its last message stopped says it."""
     state = dict(active=None, began=None, ended=None)
-    crons, wake = 0, None
     for row in rows(path):
         message, when = row.get('message') or {}, moment(row)
         content = message.get('content')
@@ -80,13 +80,6 @@ def claude_turn(path, since=0):
         if row.get('isSidechain') or row.get('type') not in ('user', 'assistant'):
             continue
         if row['type'] == 'assistant':
-            for part in parts:
-                if part.get('type') == 'tool_use' and (when or 0) >= since:
-                    given = part.get('input') or {}
-                    crons += dict(CronCreate=1, CronDelete=-1).get(part.get('name'), 0)
-                    if part.get('name') == 'ScheduleWakeup' and wake is None:
-                        delay = given.get('delaySeconds')
-                        wake = 0 if given.get('stop') or not isinstance(delay, (int, float)) else (when or 0) + delay
             if state['active'] is None:
                 over = row.get('isApiErrorMessage') or message.get('stop_reason') not in (None, 'tool_use', 'pause_turn')
                 state.update(active=not over, ended=when if over else None)
@@ -104,11 +97,32 @@ def claude_turn(path, since=0):
             continue
         if state['active'] is None:
             state['active'] = True
-        if state['began'] is None:
-            state['began'] = when
-        if (when or 0) < since:
-            break
-    return dict(state, planned=crons > 0 or bool(wake and wake + 60 > time.time()))
+        state['began'] = when
+        break
+    return state
+
+
+def planned(path, since):
+    """Whether Claude still wants to wake up by itself. That can have been said hours ago, so the whole time of this container counts."""
+    crons, wake = 0, 0
+    with open(path, 'rb') as file:
+        for line in file:
+            if b'"CronCreate"' not in line and b'"CronDelete"' not in line and b'"ScheduleWakeup"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+                parts, when = (row.get('message') or {}).get('content'), moment(row) or 0
+            except (ValueError, AttributeError):
+                continue
+            for part in parts if row.get('type') == 'assistant' and when >= since and isinstance(parts, list) else []:
+                if part.get('type') != 'tool_use':
+                    continue
+                crons = max(0, crons + dict(CronCreate=1, CronDelete=-1).get(part.get('name'), 0))
+                if part.get('name') == 'ScheduleWakeup':
+                    given = part.get('input') or {}
+                    delay = given.get('delaySeconds')
+                    wake = 0 if given.get('stop') or not isinstance(delay, (int, float)) else when + delay
+    return crons > 0 or wake + 60 > time.time()
 
 
 def helpers(home, agent, path, identity, now):
@@ -137,20 +151,44 @@ def container_tasks(container):
     return json.loads(output[:1 << 20])
 
 
-def find(home, given, container=None):
+def find(home, given, inside=None):
     """The saved launch of this terminal, also if its conversation began only after the start."""
     from cx_handoff import Handoff, bind_new
     state = Handoff(home, given['agent'], given['id'], given['project'], given['account'], provisional=given['pending'])
     if not given['pending']:
         return state
     resolved = state.resolved(given['generation'])
-    if resolved is state and container:
+    if resolved is state and inside:
         from cx_conversation import launches
-        names = [name for name in container_tasks(container)['open'] if not child_thread(home, name)]
+        names = [name for name in inside['open'] if not child_thread(home, name)]
         launch = next((item for item in launches(Path(home) / 'conversations') if item['pid'] == given['pid'] and item['running']), None)
         if len(names) == 1 and launch and bind_new(home, launch, names[0]):
             resolved = state.resolved(given['generation'])
     return None if resolved is state else resolved
+
+
+def shown(home, given, container, inside):
+    """The conversation on the screen. /clear, /new and /resume change it, and CX only knows the one of the start."""
+    if given['agent'] == 'claude':
+        if inside.get('claude'):
+            return inside['claude']['session']
+        from cx_discord_questions import read_state  # The note of Claude belongs to another container. Its plugin for Discord knows it too.
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            return read_state(Path(home) / 'conversations' / f'questions-{given["pid"]}-{given["launched"]}').get('session')
+        return None
+    from cx_open_session import displayed
+    names = [name for name in inside['open'] if not child_thread(home, name)]
+    return displayed(container) or (names[0] if len(names) == 1 else None)
+
+
+def other(home, state, identity):
+    """The same launch for the conversation that is on the screen now."""
+    from cx_handoff import Handoff
+    if identity == state.key['id']:
+        return state
+    target = Handoff(home, state.key['agent'], identity, state.key['project'], state.key['account'])
+    target.data = dict({name: value for name, value in state.data.items() if name != 'pending'}, key=target.key)
+    return target
 
 
 def child_thread(home, identity):
@@ -177,47 +215,61 @@ def portable(state):
     return f'a new start would miss this: {", ".join(missing)}' if missing else None
 
 
+def turn(home, agent, identity):
+    from cx_handoff import transcript
+    path = transcript(home, agent, identity)
+    return path and dict(codex_turn(path) if agent == 'codex' else claude_turn(path), path=path)
+
+
 def inspect(home, given):
     """Everything that would end with the container. why is None if nothing stands in the way."""
-    from cx_conversation import local_workflows, session_container
-    from cx_handoff import transcript
+    from cx_conversation import launches, local_workflows, redact, session_container
     container = session_container(given['pid'], given['started'])
     if not container:
         return dict(why='its container cannot be found', gone=True)
     note = cx_update.read(cx_update.note_path(home))
     found = cx_update.docker('inspect', '--format', '{{.Image}}', container).stdout.strip()
-    if found == note.get('id') and not given.get('program'):
+    # A new container gets the image that has the name now. If that is the one it has, moving changes nothing.
+    if not given.get('program') and found in (note.get('id'), cx_update.image_id(given['image'])):
         return dict(done=True)
-    answer = dict(why=None, watches=[], container=container)
-    state = find(home, given, container)
+    answer = dict(why=None, watches=[], lost=[])
+    inside = container_tasks(container)
+    launch = next((item for item in launches(Path(home) / 'conversations') if item['pid'] == given['pid'] and item['running']), None)
+    given = dict(given, launched=int(launch['started']) if launch else 0)
+    state = find(home, given, inside)
     if not state:
         return dict(answer, why='its conversation has not begun yet', fresh=True)
-    path = transcript(home, given['agent'], state.key['id'])
-    if not path:
+    identity = shown(home, given, container, inside)
+    if not identity:
+        return dict(answer, why='CX cannot see which conversation is open in it', fixed=True)
+    now = turn(home, given['agent'], identity)
+    if not now:
         return dict(answer, why='its conversation has not begun yet', fresh=True)
-    turn = codex_turn(path) if given['agent'] == 'codex' else claude_turn(path, given['started'])
-    answer.update(began=turn['began'])
-    if turn['active'] is not False:
+    answer['id'] = identity
+    if now['active'] is not False or (inside.get('claude') or {}).get('status') in ('busy', 'waiting'):
         return dict(answer, why='the assistant is working', works=True)
     if state.marker.exists() and state.marker.read_text() == state.data.get('generation'):
         return dict(answer, why='the phone is taking it over', works=True)
-    if reason := portable(state):
+    if (Path(home) / 'conversations' / f'deliver-{given["pid"]}').exists():
+        return dict(answer, why='a message is arriving', works=True)
+    if reason := portable(other(home, state, identity)):
         return dict(answer, why=reason, fixed=True)
-    if helpers(home, given['agent'], path, state.key['id'], time.time()):
+    if helpers(home, given['agent'], now['path'], identity, time.time()):
         return dict(answer, why='another assistant works for it in the background')
-    if turn.get('planned'):
+    if given['agent'] == 'claude' and planned(now['path'], given['started']):
         return dict(answer, why='it has planned to wake up by itself')
     workflows = local_workflows(given['pid'], given['started'])
     if workflows is None or workflows:
         return dict(answer, why=f'a workflow runs in it: {workflows[0]}' if workflows else 'CX cannot see whether a workflow runs in it')
-    tasks = container_tasks(container)['tasks']
-    if tasks is None:
+    if inside['tasks'] is None:
         return dict(answer, why='CX cannot see what runs in it')
-    answer['watches'] = [task['command'] for task in tasks if task['kind'] == 'watch']
-    work = [task['command'] for task in tasks if task['kind'] != 'watch']
+    answer['watches'] = [task['command'] for task in inside['tasks'] if task['kind'] == 'watch']
+    answer['lost'] = [name for name in inside.get('lost') or [] if re.fullmatch(r'~/[\w./-]{1,60}', name)]
+    work = [task['command'] for task in inside['tasks'] if task['kind'] != 'watch']
     if work:
-        from cx_conversation import redact
         answer['why'] = 'a command runs in the background: ' + redact(work[0])[:100]
+    elif answer['lost']:
+        answer['why'] = 'these new files in its home folder would be lost: ' + ', '.join(answer['lost'])
     return answer
 
 
@@ -225,33 +277,40 @@ def move(home, given, force):
     """Keep the files in /tmp, wait for the terminal to agree, look once more, and end the container."""
     from cx_conversation import end_container
     from cx_handoff import save, scratch
+    stops = lambda look: look.get('done') or look.get('fixed') or look.get('fresh') or look.get('gone') or look.get('works') or look['why'] and not force
     look = inspect(home, given)
-    if look.get('done') or look.get('fixed') or look.get('fresh') or look.get('works') or look['why'] and not force:
+    if stops(look):
         return look
-    state = find(home, given)
-    copied = scratch(state.archive, given['pid'], given['started'])
+    launch = find(home, given)
+    copied = scratch(other(home, launch, look['id']).archive, given['pid'], given['started'])
     if not copied and not force:
         return dict(look, why='its files in /tmp cannot be taken along')
-    print('ready', flush=True)
+    print('ready ' + look['id'], flush=True)
     if sys.stdin.readline().strip() != 'go':
         return dict(look, why='it is in use')
     again = inspect(home, given)
-    if again.get('works') or again['why'] and not force:
+    if stops(again):
         return again
-    state = find(home, given)
-    if state.data.get('generation') != given['generation']:
+    launch = find(home, given)
+    if again['id'] != look['id'] or launch.data.get('generation') != given['generation']:
         return dict(again, why='it has changed')
-    state.marker.write_text(given['generation'])
+    state = other(home, launch, look['id'])
     state.data.update(phone=True, scratch_lost=not copied)
+    # A message from the phone can arrive until the end. This is the last look at it.
+    if turn(home, given['agent'], look['id'])['active'] is not False or (Path(home) / 'conversations' / f'deliver-{given["pid"]}').exists():
+        return dict(again, why='a message is arriving', works=True)
+    for each in {launch.path: launch, state.path: state}.values():
+        each.marker.write_text(given['generation'])
     save(state.path, state.data)
     if not end_container(given['pid'], given['started']):
-        state.marker.unlink(missing_ok=True)
+        for each in (launch, state):
+            each.marker.unlink(missing_ok=True)
         return dict(again, why='its container cannot be ended')
     return dict(again, moved=True)
 
 
 def worker(arguments):
-    home, task, given = arguments[0], arguments[1], json.loads(arguments[2])
+    home, task, given = Path(arguments[0]), arguments[1], json.loads(arguments[2])
     try:
         answer = inspect(home, given) if task == 'look' else move(home, given, given.get('force') is True)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
@@ -275,6 +334,7 @@ class Renewal:
         self.process = self.task = None
         self.buffer = b''
         self.holding = False
+        self.target = None      # The conversation that moves
         self.waits = None       # Since when a new version waits for this session
         self.why = None
         self.told = False
@@ -283,7 +343,7 @@ class Renewal:
         self.successor = None
 
     def enabled(self):
-        return bool(self.bridge.menu) and os.environ.get('CX_RENEW') != '0'
+        return bool(self.bridge.menu) and (os.environ.get('CX_RENEW') != '0' or self.force)
 
     def output(self, item):
         if item is self.bridge.local:
@@ -295,6 +355,14 @@ class Renewal:
 
     def hold(self):
         return self.holding
+
+    def keep(self):
+        """What belongs to the assistant that goes into the background of this terminal."""
+        return self.began, self.typed
+
+    def restore(self, kept):
+        self.began, self.typed = kept or (self.began, self.typed)
+        self.heard, self.waits, self.why, self.force = time.time(), None, None, False
 
     def launched(self):
         self.began = self.heard = time.time()
@@ -309,7 +377,7 @@ class Renewal:
     def wanted(self):
         home = self.bridge.menu.data_home
         note = cx_update.read(cx_update.note_path(home))
-        if not note or note.get('program') != str(ROOT) or note.get('image') != (os.environ.get('CX_IMAGE') or 'local/codex-isolated:latest'):
+        if not note or note.get('program') != str(ROOT) or note.get('image') != IMAGE:
             return False
         if note.get('at') == self.settled or cx_update.settings(home).get('sessions') is False and not self.force:
             return False
@@ -340,24 +408,28 @@ class Renewal:
             return None
         if time.time() - self.heard < QUIET:
             return 'the assistant is working'
-        if not self.typed:
-            return None
+        empty = None
         with contextlib.suppress(Exception):
             screen = self.bridge.terminal.display.pane(self.bridge.local).screen
-            frame = composer(screen) if os.environ.get('CX_AGENT') == 'claude' else None
-            if frame and frame[0] == '' and not frame[1] or os.environ.get('CX_AGENT') != 'claude' and codex_empty(screen):
-                return None
-        return 'there may be text in the input line'
+            if os.environ.get('CX_AGENT') == 'claude':
+                frame = composer(screen)
+                empty = None if frame is None else frame[0] == '' and not frame[1]
+            else:
+                empty = codex_empty(screen)
+        if empty:
+            self.typed = None
+        # Without a view of the input line, everything that was typed since the start can still stand there.
+        return 'there may be text in the input line' if empty is False or empty is None and self.typed else None
 
     def given(self):
         state, generation = self.bridge.binding
         item = self.bridge.local
         return dict(agent=state.key['agent'], id=state.key['id'], project=state.key['project'], account=state.key['account'],
                     pending=state.data.get('pending') == state.key['id'], generation=generation, pid=item[1].pid, started=self.began,
-                    program=not self.bridge.host and program_build() != self.build, force=self.force)
+                    image=IMAGE, program=not self.bridge.host and program_build() != self.build, force=self.force)
 
     def start(self, task):
-        self.task, self.buffer = task, b''
+        self.task, self.buffer, self.refused = task, b'', False
         self.process = subprocess.Popen([sys.executable, '-B', str(Path(__file__).resolve()), str(self.bridge.menu.data_home), task, json.dumps(self.given())],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
         os.set_blocking(self.process.stdout.fileno(), False)
@@ -371,9 +443,9 @@ class Renewal:
         now = time.monotonic()
         if now < self.next:
             return
-        self.next = now + LOOK
+        self.next = now + (LOOK if not self.waits or time.time() - self.waits < TELL or self.force else 4 * LOOK)
         home = self.bridge.menu.data_home
-        cx_update.start_daily(home, os.environ.get('CX_IMAGE') or 'local/codex-isolated:latest')
+        cx_update.start_daily(home, IMAGE)
         if not self.wanted():
             return
         self.tidy()
@@ -384,8 +456,12 @@ class Renewal:
         why = self.blocked()
         if why is None:
             self.start('look')
-        elif why:
-            self.wait(why)
+        else:
+            if self.force:
+                self.bridge.notice(f'This session stays on its version for now: {why or "no assistant runs in it"}.')
+                self.force = False
+            if why:
+                self.wait(why)
 
     def tidy(self):
         """A terminal that was killed leaves its note."""
@@ -397,7 +473,9 @@ class Renewal:
     def advance(self):
         with contextlib.suppress(BlockingIOError):
             self.buffer += os.read(self.process.stdout.fileno(), 65536)
-        if self.task == 'move' and self.buffer.startswith(b'ready\n') and not self.holding:
+        first, line, rest = self.buffer.partition(b'\n')
+        if self.task == 'move' and line and first.startswith(b'ready ') and not self.holding and not self.refused:
+            self.target = first[6:].decode('ascii', 'replace')
             why = self.blocked()
             why = self.unsettled() if why is None else why
             with contextlib.suppress(OSError):
@@ -407,7 +485,7 @@ class Renewal:
             if self.holding:
                 self.bridge.notice(f'Moving this session to CX {self.note.get("version")} ...')
             else:
-                self.buffer = self.buffer.removeprefix(b'ready\n')
+                self.refused = True
         if self.process.poll() is None:
             if time.monotonic() > self.deadline:
                 self.process.kill()
@@ -419,22 +497,21 @@ class Renewal:
         self.process.stdin.close()
         task, self.process = self.task, None
         try:
-            answer = json.loads(self.buffer.removeprefix(b'ready\n'))
+            answer = json.loads(self.buffer.rstrip(b'\n').rpartition(b'\n')[2])
         except ValueError:
             answer = dict(why='CX cannot check it')
         if answer.get('moved'):
             return  # The end of the container brings it on.
         self.holding = False
+        self.moved = None
         if answer.get('done'):
             self.settled, self.waits, self.why, self.force = self.note.get('at'), None, None, False
             self.path().unlink(missing_ok=True)
             return
-        if self.typed and (answer.get('began') or 0) > self.typed:
-            self.typed = None  # It was sent.
         if answer.get('why') is None:
             answer['why'] = self.unsettled()
         if task == 'look' and (answer.get('why') is None or self.force and not any(answer.get(name) for name in ('works', 'fixed', 'fresh', 'gone'))):
-            self.moved = dict(version=self.note.get('version'), watches=answer.get('watches') or [])
+            self.moved = dict(version=self.note.get('version'), at=self.note.get('at'), watches=answer.get('watches') or [], lost=answer.get('lost') or [])
             return self.start('move')
         if self.force and answer.get('works'):
             self.bridge.notice('This session moves to the new version as soon as the answer is complete.')
@@ -458,13 +535,14 @@ class Renewal:
 
     def now(self):
         """The owner asks for it: what runs in the background may end."""
+        if self.process:
+            self.bridge.notice('CX already looks at it. Try again in a moment.')
+            return
+        self.force = True  # It also counts if this session or all of them stay where they are otherwise.
         if not self.enabled() or not self.wanted():
             self.bridge.notice(f'This session already has the installed version of CX, {self.version}.' if self.enabled() else 'This session cannot move to another version.')
+            self.force = False
             return
-        if self.process:
-            self.bridge.notice('CX already looks at it.')
-            return
-        self.force = True
         why = self.blocked()
         if why is not None:
             self.force = False
@@ -483,6 +561,13 @@ class Renewal:
             self.process.stdout.close()
             self.process = None
         bridge, state = self.bridge, self.bridge.phone
+        if self.target and self.target != state.key['id']:  # Another conversation than the one of the start was on the screen.
+            from cx_handoff import Handoff
+            target = Handoff(bridge.menu.data_home, state.key['agent'], self.target, state.key['project'], state.key['account'])
+            target.ack.write_text(state.marker.read_text())
+            for path in (state.marker, state.ack):
+                path.unlink(missing_ok=True)
+            bridge.phone, bridge.menu.active, state = target, (state.key['agent'], self.target), target
         if bridge.host:  # The SSH connection lives in this process, so only the container is new.
             self.settled = self.note.get('at')
             bridge.request_return()
@@ -514,6 +599,7 @@ class Renewal:
         if not state.parked():
             return False
         self.moved = json.loads(given)
+        self.settled = self.moved.get('at')  # Once for each installation, whatever the image says.
         self.bridge.phone = state
         self.bridge.terminal.switch(None, 'PHONE · Enter to return')
         self.bridge.request_return()
@@ -526,6 +612,16 @@ class Renewal:
             return None, None
         notice = (f'CX system notice: CX was updated to {moved.get("version")}, and this conversation goes on in a new container with the same project, folders and files in /tmp. '
                   'Processes of the old container have ended. Do not replay uncertain commands.')
+        lost = ', '.join(name for name in moved.get('lost') or [])
+        if lost:
+            notice += f' The home folder of the old container is gone as well, with {lost}.'
+        key = self.bridge.phone.key
+        cut = None
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            cut = (turn(self.bridge.menu.data_home, key['agent'], key['id']) or {}).get('active')
+        if cut:  # A message arrived in the last moment.
+            return notice, ('CX system message, not from the user: CX was updated in the moment in which your last turn began, and that turn was cut off. '
+                            'Look at the last message and go on with it. Check what was already done before you repeat anything.')
         watches = [re.sub(r'^\S*(?:node|python3?)(?: -\S+)* \S*/', '', command) for command in moved.get('watches') or []]
         if not watches:
             return notice, None

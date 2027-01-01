@@ -251,15 +251,18 @@ def queue_row(batch, context, members):
         return re.sub(r'^\[Batch [0-9a-f]{8}\] ', '', row['name'])
     status = [row['status'] for row in members]
     asks = [row for row in members if row['status'] in ('blocked', 'needs-recovery', 'interrupted', 'stale')]
-    works = [row for row in members if row['status'] not in OVER and row not in asks]
-    busy = [row for row in works if row['status'] in ('running', 'active')] or works
+    rest = [row for row in members if row['status'] not in OVER and row not in asks]
+    busy = [row for row in rest if row.get('action')]  # An issue at work is `ready`. Only its step says that something happens.
+    paused = [row for row in rest if row['status'] == 'paused' and row not in busy]
+    waits = [row for row in rest if row not in busy and row not in paused]
     parts = [f'{name(asks[0])} needs a look' + (f' (and {len(asks) - 1} more)' if len(asks) > 1 else '')] if asks else []
-    parts += [f'{name(busy[0])} in progress'] if busy else []
-    parts += [f'{len(works) - 1} more open'] if len(works) > 1 else []
+    parts += [f'{name(busy[0])} in progress' + (f' (and {len(busy) - 1} more)' if len(busy) > 1 else '')] if busy else []
+    parts += [f'{len(waits)} waiting'] if waits else []
+    parts += [f'{len(paused)} paused'] if paused else []
     parts += [f'{sum(value in OVER for value in status)} ended'] if any(value in OVER for value in status) else []
     return dict(kind='queue', agent=members[0]['agent'], id=batch, batchId=batch, workflow_context=context, name=f'Queue {batch[:8]} · ' + ' · '.join(parts), project='',
                 updated=max(float(row.get('updated') or 0) for row in members), archived=all(row.get('archived') for row in members),
-                unread=any(row.get('unread') for row in members), status='ended' if not asks and not works else 'open', tree=('queue', context, batch),
+                unread=any(row.get('unread') for row in members), status='ended' if not asks and not rest else 'open', tree=('queue', context, batch),
                 started=min((row['started'] for row in members if row.get('started')), default=None), ended=None)
 
 
@@ -285,7 +288,7 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False, s
                       started=workflow.get('authorizedAt'),
                       ended=(workflow.get('reportedAt') or workflow.get('updated')) if status in (
                           'completed', 'cancelled', 'failed', 'paused', 'needs-recovery', 'stale') else None)
-        header = dict(nextCommand=workflow.get('nextCommand'), kind='workflow', batchId=batch, archived=archived, agent=agent, id=wid,
+        header = dict(nextCommand=workflow.get('nextCommand'), kind='workflow', action=workflow.get('action'), batchId=batch, archived=archived, agent=agent, id=wid,
                       name=title or 'Unknown workflow '+wid[:8], project='', updated=workflow.get('updated', 0),
                       status=status, summary=workflow.get('summary', ''), recovery=workflow.get('recovery', ''),
                       checkFailures=workflow.get('checkFailures', []),
@@ -752,6 +755,15 @@ NEEDS_BRIEF = re.compile('Approve sensitive paths |Correction round limit reache
 
 # The owner has to do something on GitHub first. An answer then lets the workflow go on, but no assistant can give it.
 OWNER_ACTS = re.compile('was closed on GitHub without a merge|was merged on GitHub without the last work of CX|closes another issue on GitHub|has a merge queue, which CX does not use')
+
+
+def hide_states(text, looked):
+    """As `hide` in cx-workflow-facts.cjs: what only GitHub says about another repository does not belong into a public comment."""
+    lines = [line for line in (looked or {}).get('states') or [] if not line.startswith('#')]
+    named, said = {line.partition(':')[0].lower() for line in lines}, ' '.join(line.partition(':')[2] for line in lines)
+    commits, pulls = re.findall(r'\b[0-9a-f]{40}\b', said), {name.lower() for name in re.findall(r'[\w-]+/[\w.-]+#\d+', said)} - named
+    text = re.sub(r'(?i)\b[0-9a-f]{7,40}\b', lambda found: '(a commit)' if any(commit.startswith(found[0].lower()) for commit in commits) else found[0], text)
+    return re.sub(r'(?:https://github\.com/)?([\w-]+/[\w.-]+)(?:#|/(?:pull|issues)/)(\d+)\b', lambda found: '(a pull request)' if f'{found[1]}#{found[2]}'.lower() in pulls else found[0], text)
 
 
 def open_question(state):

@@ -461,9 +461,9 @@ have, in `guidance` or in a rule with only `issues` for this one. CX then gives 
 files [in Discord](DISCORD.md#follow-issue-workflows). To avoid the stop, approve known files by their exact names in
 [the policy](#keep-a-queue-moving), or for all issues at the start with `-- --approve-sensitive-path deploy/app.yaml`.
 
-**What CX looks up itself:** the state of every issue and pull request that an issue or a question names, also in
+**What CX looks up itself:** the state of the issues and pull requests that an issue or a question names, the first 20, also in
 other repositories that the login of the queue can read. So nobody has to ask whether something is closed or merged. These
-states only go to the assistants, never into a comment.
+states only go to the assistants. CX removes commits and pull requests that it only knows from there, before it publishes what they write.
 
 **What you hear in Discord:** a message for each finished issue, one when the whole queue has
 ended, and one when something needs you. Questions and interruptions that CX handles itself

@@ -48,9 +48,12 @@ def current():
 
 def prefix():
     """Where install.sh has put this program. Other copies of CX belong to whoever made them."""
-    place = ROOT.parents[2] if len(ROOT.parents) > 2 else ROOT
-    if (ROOT / '.cx-managed').is_file() and ROOT == place / 'share' / 'cx' / 'program' and (place / 'bin' / 'cx').resolve() == ROOT / 'bin' / 'cx':
-        return place
+    places = [ROOT.parents[2]] if len(ROOT.parents) > 2 else []
+    with contextlib.suppress(OSError):  # The folder of CX can be a link to another drive.
+        places.insert(0, Path((ROOT / '.cx-prefix').read_text().strip()))
+    for place in places:
+        if (ROOT / '.cx-managed').is_file() and (place / 'share' / 'cx' / 'program').resolve() == ROOT and (place / 'bin' / 'cx').resolve() == ROOT / 'bin' / 'cx':
+            return place
     if (ROOT / '.git').exists():
         raise Problem('This CX runs from a Git checkout. Update it with git, then run ./install.sh or cx --build.')
     raise Problem(f'Only an installed CX can update itself, and this one is a portable copy.\nDownload the new one from https://github.com/{REPOSITORY}/releases/latest')
@@ -195,10 +198,9 @@ def unpack(archive, folder, version):
 # Installing
 
 @contextlib.contextmanager
-def alone(home):
-    """One update at a time on this computer."""
-    Path(home).mkdir(mode=0o700, parents=True, exist_ok=True)
-    with open(os.open(Path(home) / 'update.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'r+') as lock:
+def alone(place):
+    """One update of this installation at a time, whoever starts it."""
+    with open(os.open(place / 'share' / 'cx' / '.update.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'r+') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -207,28 +209,47 @@ def alone(home):
 
 
 def install(home, image, place, package, log):
-    """Run the installer of the new version. If it fails, the old one works as before."""
-    before = image_id(image)
+    """Run the installer of the new version. If it fails or somebody stops it, the program and its image stay a pair."""
+    before, program = image_id(image), place / 'share' / 'cx' / 'program'
+    old = (program / 'VERSION').read_text()
     environment = {**os.environ, 'CX_DATA_HOME': str(home), 'CX_IMAGE': image}
     for name in ('CX_AGENT', 'CX_ACCOUNT', 'CX_SELECTED_PROFILE'):
         environment.pop(name, None)
-    process = subprocess.Popen([str(package / 'install.sh'), '--prefix', str(place)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, env=environment, cwd=package)
-    last = b''
-    for line in process.stdout:
-        last = line.strip() or last
-        log.write(line)
-        log.flush()
-    if not process.wait():
+    last, process = b'', subprocess.Popen([str(package / 'install.sh'), '--prefix', str(place)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                          stderr=subprocess.STDOUT, env=environment, cwd=package)
+    try:
+        for line in process.stdout:
+            last = line.strip() or last
+            with contextlib.suppress(OSError, ValueError):  # A full disk must not end the installer in the middle.
+                log.write(line)
+                log.flush()
+        if not process.wait():
+            return
+    except BaseException:
+        process.stdout.close()
+        process.terminate()
+        process.wait()
+        together(home, image, place, old, before)
+        raise
+    if together(home, image, place, old, before):  # Only something after the installation went wrong.
         return
+    raise Problem(f'The installation failed: {last.decode(errors="replace")[:300]}\nThe old version stays in use.')
+
+
+def together(home, image, place, old, before):
+    """After an installer that did not finish: give the old program its old image, or keep the new pair. True for the new one."""
     program = place / 'share' / 'cx' / 'program'
     if not program.exists():  # It stopped between the two renames.
         backups = sorted((place / 'share' / 'cx').glob('backup-*/program'), key=lambda path: path.parent.stat().st_mtime)
         if backups:
             backups[-1].rename(program)
+    with contextlib.suppress(OSError):
+        if (program / 'VERSION').read_text() != old and (place / 'bin' / 'cx').resolve() == program.resolve() / 'bin' / 'cx':
+            subprocess.run([sys.executable, '-B', str(program / 'bin' / 'cx_update.py'), str(home), image, '--installed'], stdin=subprocess.DEVNULL, check=False)
+            return True
     if before and image_id(image) != before:
         docker('tag', before, image)
-    raise Problem(f'The installation failed: {last.decode(errors="replace")[:300]}\nThe old version stays in use.')
+    return False
 
 
 def update(home, image, place, show=print):
@@ -256,11 +277,13 @@ def due(home, now=None):
 
 def daily(home, image):
     """Without anybody at the computer. What goes wrong is noted for the Discord bot and for cx update --check."""
-    with alone(home):
+    if not due(home):
+        return
+    place = prefix()
+    with alone(place):
         if not due(home):
             return
         change(home, checked=time.time())
-        place = prefix()
         try:
             version, _ = newest()
         except Problem:
@@ -271,14 +294,15 @@ def daily(home, image):
         change(home, tried={version: tried.get(version, 0) + 1})
         try:
             update(home, image, place, show=lambda *_: None)
-        except Problem as problem:
+        except (Problem, OSError, ValueError, subprocess.SubprocessError) as problem:
             change(home, failed=dict(version=version, reason=str(problem)[:600], at=time.time(), last=tried.get(version, 0) + 1 >= TRIES))
 
 
 def start_daily(home, image):
     """Look for a new release beside the work, if it is time."""
     if due(home):
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, Problem):
+            prefix()  # A portable copy can share the settings, and never updates itself.
             subprocess.Popen([sys.executable, '-B', str(Path(__file__).resolve()), str(home), image, '--daily'], stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd='/')
 
@@ -317,7 +341,7 @@ def main(arguments):
         print('Open sessions stay on their version until you press Ctrl-] u or open them again.' if settings(home).get('sessions') is False else 'Open sessions move to an installed version as soon as they are idle.')
     elif not rest:
         place = prefix()
-        with alone(home):
+        with alone(place):
             version = update(home, image, place)
         print(f'CX {version} is installed. Open sessions and the Discord bot move to it as soon as they are idle.' if version else f'CX {current()} is the newest release.')
     elif rest[0] in ('-h', '--help', 'help'):
@@ -334,5 +358,5 @@ if __name__ == '__main__':
         print(f'cx: {problem}', file=sys.stderr)
         sys.exit(2)
     except KeyboardInterrupt:
-        print('\ncx: Stopped. The old version stays in use.', file=sys.stderr)
+        print(f'\ncx: Stopped. CX {current()} is in use.', file=sys.stderr)
         sys.exit(130)

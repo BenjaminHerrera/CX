@@ -7,10 +7,13 @@ import json
 import os
 import re
 import sys
+import time
 
 STARTUP = 45  # Seconds after the start of the assistant in which its own helpers appear
+LOST = ('.gitconfig', '.git-credentials', '.netrc', '.npmrc', '.pypirc', '.ssh', '.aws', '.kube', '.docker', '.gnupg', '.config', '.local/bin', '.local/lib')  # The home folder ends with the container.
 SHELLS = {'sh', 'bash', 'dash', 'zsh', 'fish'}
 OWN = re.compile(r'/(?:usr/local/bin|opt/cx[\w.-]*)/(?:cx_codex_open\.py|cx-workflow session-activity)')
+OWN_PART = re.compile(r'/usr/local/bin/cx_codex_open\.py\b')
 WATCH = re.compile(r'^(?:\S*(?:node|python3?)(?: -\S+)* )?\S*/(?:cx-call wait|cx-watch)\b')
 ROLLOUT = re.compile(r'/rollout-[^/]*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$')
 
@@ -31,7 +34,7 @@ def processes(root='/proc'):
         while words and not words[-1]:
             words.pop()
         if fields[0] not in 'ZX' and words:
-            found[int(name)] = dict(parent=int(fields[1]), start=int(fields[19]) / ticks, words=words, name=before.partition('(')[2])
+            found[int(name)] = dict(parent=int(fields[1]), start=int(fields[19]) / ticks, words=words, tick=fields[19])
     return found
 
 
@@ -42,6 +45,18 @@ def program(words):
         if name in ('codex', 'claude', 'codex.js', 'cli.js'):
             return True
     return False
+
+
+def assistant(found):
+    """The first process of the assistant below the one that holds the container."""
+    def depth(pid):
+        steps = 0
+        while pid in found and pid != 1 and steps < 100:
+            pid, steps = found[pid]['parent'], steps + 1
+        return steps if pid == 1 else None
+    rows = [(depth(pid), found[pid]['start'], pid) for pid in found if program(found[pid]['words'])]
+    rows = [row for row in rows if row[0]]
+    return min(rows)[2] if rows else None
 
 
 def line(words):
@@ -69,12 +84,10 @@ def tasks(found, me):
     for pid, item in found.items():
         if pid != 1 and item['parent'] == 0 and OWN.search(line(item['words'])):
             outside |= {pid, *below(pid)}
-    assistants = [pid for pid in below(1) if program(found[pid]['words']) and pid not in outside]
-    if not assistants:
+    first = assistant(found)
+    if first is None:
         return None
-    # The assistant can consist of several processes that start one another.
-    first = min(assistants, key=lambda pid: found[pid]['start'])
-    began = found[first]['start']
+    began, codex = found[first]['start'], 'codex' in line(found[first]['words'][:2])
     above, pid = {1}, first
     while pid in found:
         above.add(pid)
@@ -85,8 +98,10 @@ def tasks(found, me):
         item = found[pid]
         name = os.path.basename(item['words'][0]).lstrip('-')
         shell = name in SHELLS and any(re.fullmatch('-[a-z]*c[a-z]*', word) for word in item['words'][1:3])
-        part = not shell and name.startswith('codex')  # Codex starts parts of itself with the first turn. What they run counts.
-        if pid not in above and pid not in outside and not part and item['start'] >= began and (shell or item['start'] > began + STARTUP):
+        part = not shell and (name.startswith('codex') or bool(OWN_PART.search(line(item['words']))))  # Codex starts parts of itself with the first turn. What they run counts.
+        # Claude runs its commands below a shell. Codex starts them like its MCP servers, so there only what calls itself one is a helper.
+        helper = item['start'] <= began + STARTUP and (not codex or 'mcp' in line(item['words']).lower())
+        if pid not in above and pid not in outside and not part and item['start'] >= began and (shell or not helper):
             if program(item['words']) and not shell:
                 rows.append(dict(kind='program', command=line(item['words'])[:200]))
                 return
@@ -123,6 +138,41 @@ def conversations(found, root='/proc'):
     return sorted(names)
 
 
+def claude(found, root='/proc', home=None):
+    """What Claude Code notes about itself: the conversation on the screen and whether it works. Containers share the folder and
+    often the process number, so the note has to name this process."""
+    pid, home = assistant(found), home or os.environ.get('CLAUDE_CONFIG_DIR')
+    try:
+        with open(f'{home}/sessions/{pid}.json') as file:
+            note = json.load(file)
+        if note['pid'] == pid and str(note['procStart']) == found[pid]['tick'] and note['pidDomain'].endswith(os.readlink(f'{root}/{pid}/ns/pid')):
+            return dict(session=str(note['sessionId']), status=str(note.get('status')))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def lost(found, home=None):
+    """Settings and programs in the home folder that are newer than the assistant, for example a login."""
+    pid, home, names = assistant(found), home or os.path.expanduser('~'), []
+    try:
+        with open('/proc/uptime') as file:
+            began = time.time() - float(file.read().split()[0]) + found[pid]['start'] + STARTUP
+    except (OSError, KeyError, ValueError):
+        return []
+    for name in LOST:
+        top = os.path.join(home, name)
+        files = [top] if os.path.isfile(top) else (os.path.join(folder, item) for folder, _, items in os.walk(top) for item in items)
+        for path in files:
+            try:
+                if os.lstat(path).st_mtime > began:
+                    names.append('~/' + name)
+                    break
+            except OSError:
+                continue
+    return names
+
+
 if __name__ == '__main__':
     everything = processes()
-    json.dump(dict(tasks=tasks(everything, os.getpid()), open=conversations(everything)), sys.stdout)
+    json.dump(dict(tasks=tasks(everything, os.getpid()), open=conversations(everything), claude=claude(everything), lost=lost(everything)), sys.stdout)

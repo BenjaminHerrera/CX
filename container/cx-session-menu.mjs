@@ -121,6 +121,8 @@ export function internalSource(source) {
 // Only the first words that CX itself wrote count. A conversation without a title can belong to the user.
 const DECIDES='CX looks after a queue of issues, and ';
 const decides=text=>typeof text==='string'&&text.startsWith(DECIDES);
+// Whoever gave it a name wants to see it.
+const named=(root,id)=>fs.existsSync(names(root,id).file);
 function firstPrompt(line) {
   try {
     const row=JSON.parse(line),content=row.type==='user'&&!row.isMeta?row.message?.content:null;
@@ -138,7 +140,7 @@ export async function listSessions({codexRoot,claudeRoot,client,includeInternal=
         ...(!includeInternal?{sourceKinds:['cli','vscode','exec','appServer','unknown']}:{})});
       if(!Array.isArray(page?.data)||page.data.some(row=>!validId(row?.id))||
           (page.nextCursor!=null&&typeof page.nextCursor!=='string'))throw Error('Invalid native history page.');
-      for(const row of page.data){const internal=internalSource(row.source)||row.source==='exec'&&decides(row.preview);if(includeInternal||!internal)
+      for(const row of page.data){const internal=internalSource(row.source)||row.source==='exec'&&decides(row.preview)&&!row.name&&!named(codexRoot,row.id);if(includeInternal||!internal)
         add({agent:'codex',id:row.id.toLowerCase(),name:name(codexRoot,row),project:clean(row.cwd),updated:row.updatedAt??0,created:row.createdAt??null,archived,internal});}
       cursor=page.nextCursor;
       if(cursor && seen.has(cursor))throw Error('Native history pagination repeated a cursor.');
@@ -168,11 +170,11 @@ export async function listSessions({codexRoot,claudeRoot,client,includeInternal=
           if(!line.includes('"custom-title"'))continue;
           try {const meta=JSON.parse(line);if(meta.type==='custom-title'&&meta.sessionId?.toLowerCase()===id.toLowerCase())title=meta.customTitle;}catch {}
         }
-        if(pending.has(id.toLowerCase())||decides(prompt)&&!title&&!includeInternal)continue;
+        if(pending.has(id.toLowerCase())||decides(prompt)&&!title&&!named(claudeRoot,id)&&!includeInternal)continue;
         const archive=names(claudeRoot,id,'cx-archive');
         const archiveState=fs.existsSync(archive.file)?JSON.parse(fs.readFileSync(archive.file,'utf8')):{archived:false};
         if(typeof archiveState.archived!=='boolean')throw Error('Invalid Claude archive metadata.');
-        const row={agent:'claude',id:id.toLowerCase(),name:title,project:clean(entry?.projectPath??index.originalPath??dir),updated:stat.mtimeMs/1000,created,archived:archiveState.archived,...decides(prompt)&&!title&&{internal:true}};
+        const row={agent:'claude',id:id.toLowerCase(),name:title,project:clean(entry?.projectPath??index.originalPath??dir),updated:stat.mtimeMs/1000,created,archived:archiveState.archived,...decides(prompt)&&!title&&!named(claudeRoot,id)&&{internal:true}};
         row.name=name(claudeRoot,row);
         add(row);
       }

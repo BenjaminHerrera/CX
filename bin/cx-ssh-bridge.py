@@ -1342,7 +1342,8 @@ class Bridge:
 
     def loop(self):
         while self.running:
-            self.delivery.poll(self)
+            if not self.renewal.hold():  # A message must not go into a container that ends.
+                self.delivery.poll(self)
             self.poll_return()
             self.renewal.poll()
             if self.handoff_warning:

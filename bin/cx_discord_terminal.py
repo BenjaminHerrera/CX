@@ -88,10 +88,11 @@ def composer(screen):
 
 
 def codex_empty(screen):
-    """Codex 0.180 shows a dim hint behind its prompt as long as nothing is typed."""
+    """Codex 0.180 shows a dim hint behind its prompt as long as nothing is typed. None if the cursor is not in its input."""
     row = screen.buffer[screen.cursor.y]
-    return (screen.cursor.x == 2 and row[0].data == '›' and not row[1].data.strip()
-            and all(row[x].dim for x in range(2, screen.columns) if row[x].data.strip()))
+    if row[0].data != '›' or row[1].data.strip():
+        return None
+    return screen.cursor.x == 2 and all(row[x].dim for x in range(2, screen.columns) if row[x].data.strip())
 
 
 def plain(text):

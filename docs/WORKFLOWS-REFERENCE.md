@@ -948,7 +948,7 @@ commands as you do and holds no credentials.
 | Policy setting | Meaning | Default |
 |---|---|---|
 | `[[answers]]` with `answer`, and `match`, `issues` or both | Rules for questions, at most 50 | None |
-| `[[answers]]` with `files` and `issues` | Sensitive files that these issues may change, by their exact names in the repository. CX approves them, at most twice for an issue | None |
+| `[[answers]]` with `files` and `issues` | Sensitive files that these issues may change, by their exact names in the repository. CX approves them, at most twice for the same files of an issue | None |
 | `questions` | Who decides other questions: `"owner"` or `"assistant"`. `--decide` chooses the second if the policy says nothing | `"owner"` |
 | `guidance` | What an assistant should know for its decisions, at most 8,000 characters. If it says what to do, it also answers a question that [only you can answer](WORKFLOWS.md#keep-a-queue-moving), at most twice for an issue. CX then passes it on as a whole, or if it is longer than 3,500 characters, its sections under the highest headings | Empty |
 | `conversation` | `"codex:ID"` or `"claude:ID"` of a conversation in the same project that decides, through the Discord bot | A new one that can only read |

@@ -104,6 +104,7 @@ class SessionMenu:
         self.workflows = []
         self.query, self.cli_filter, self.status_filter, self.sort = '', 'All', 'Active', 'Name'
         self.workflows_filter = 'All'
+        self.automatic = False
         self.workflow_keys = set()
         self.control = None
         self.dense = True
@@ -152,7 +153,8 @@ class SessionMenu:
         try:
             temporary = self.data_home / f'.menu.{os.getpid()}'
             with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), 'w') as file:
-                json.dump({name: getattr(self, name) for name in self.FILTERS}, file)
+                # CX itself can show the archived ones, if there are no others. Nobody chose that.
+                json.dump({name: 'Active' if name == 'status_filter' and self.automatic else getattr(self, name) for name in self.FILTERS}, file)
             os.replace(temporary, self.data_home / 'menu.json')
         except OSError:
             pass
@@ -220,6 +222,7 @@ class SessionMenu:
                              'status': ('status_filter', ['Active', 'Archived', 'All']),
                              'sort': ('sort', ['Updated', 'Name']),
                              'workflows': ('workflows_filter', ['All', 'Hide', 'Only'])}[self.control]
+        self.automatic = self.automatic and self.control != 'status'
         setattr(self, attribute, values[(values.index(getattr(self, attribute))+direction) % len(values)])
         self.apply_filters()
         self.remember()
@@ -334,7 +337,8 @@ class SessionMenu:
                 self.workflows = workflows
                 self.apply_filters()
                 if self.mode == 'workflow' and self.target.get('kind') == 'workflow':
-                    headers = (row.get('details', row) for row in self.rows)
+                    # Also if it stands below a closed row now.
+                    headers = (row.get('details', row) for row in grouped([], self.workflows, (), lambda row: True, lambda row: '', searching=True))
                     refreshed = next((row for row in headers if row.get('kind') == 'workflow'
                                       and row['id'] == self.target['id']
                                       and row.get('workflow_context') == self.target.get('workflow_context')), None)
@@ -413,7 +417,7 @@ class SessionMenu:
                     self.start_if_empty = False
                     eligible = [row for row in rows if self.accounts(row['agent'])]
                     if eligible and not self.rows and any(row.get('archived') for row in eligible):
-                        self.status_filter = 'Archived'
+                        self.status_filter, self.automatic = 'Archived', True
                         self.apply_filters()
                         self.message = 'Archived conversations available. Enter restores and resumes; u restores only; n starts fresh.'
                     if self.opened and not eligible and not self.workflows and self.bridge.ready and not self.bridge.local:
@@ -572,7 +576,7 @@ class SessionMenu:
             self.bridge.binding = None
         self.saved[self.key(row)] = dict(row=row, item=self.bridge.local, lease=self.lease, binding=binding,
                                         launcher=self.bridge.launcher[:], account=os.environ.get('CX_ACCOUNT'),
-                                        active=self.active, label=self.bridge.assistant_label)
+                                        active=self.active, label=self.bridge.assistant_label, renewal=self.bridge.renewal.keep())
         self.bridge.local, self.lease, self.live_row = None, None, None
 
     def background_exited(self, item, status):
@@ -674,6 +678,7 @@ class SessionMenu:
                 state.path.with_suffix('.child-' + generation).write_text(str(self.bridge.local[1].pid))
             self.bridge.launcher = saved['launcher']
             self.bridge.assistant_label = saved['label']
+            self.bridge.renewal.restore(saved.get('renewal'))
             self.active = saved['active']
             self.live_row = saved['row']
             self.bridge.focus = 'local'

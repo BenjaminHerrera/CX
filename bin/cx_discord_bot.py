@@ -5042,11 +5042,15 @@ class Bot:
 
     # Updates of CX
 
-    def at_rest(self, patient=True):
+    async def at_rest(self, patient=True):
         """Whether nobody notices when the bot starts again. What runs in a terminal goes on without it, so that cannot hold it up for ever."""
         for channel, record in self.store.state['channels'].items():
             talk = self.talks.get(channel)
             if self.occupied(channel) and (patient or not (talk and talk.joined and not record.get('pending') and not talk.held and not talk.switching.locked())):
+                return False
+        for talk in list(self.talks.values()):
+            # The bot owns these containers, and they end with it. Work in the background can go on long after the answer.
+            if talk.driver and not talk.joined and await talk.driver.activity():
                 return False
         return self.ready.is_set() and self.recovered.is_set()
 
@@ -5386,10 +5390,12 @@ class Bot:
 
     async def sweep_loop(self):
         await self.ready.wait()
+        looking = None
         while True:
             await asyncio.sleep(30)
             self.spawn(self.sweep())
-            self.spawn(self.look_at_updates())
+            if not (looking and not looking.done()):  # A post can wait for Discord for a long time.
+                looking = self.spawn(self.look_at_updates())
             if time.time() - self.listed > 300 and not (self.sync_job and not self.sync_job.done()):
                 self.spawn(self.refresh())
 

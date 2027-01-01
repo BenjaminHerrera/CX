@@ -45,6 +45,8 @@ watchdog or a timer for this, and do not implement the issues here yourself.
    Never invent a decision of the owner. Do not write that ordinary open questions go to
    the owner: they asked not to be needed, so an assistant decides them. Reserve only what
    the owner or the issue reserves for the owner by name.
+   A rule with `files` and `issues` approves sensitive files. Only write one if the owner approved
+   exactly this file for this issue by its name. Otherwise CX asks them.
 
    ```toml
    guidance = "Follow docs/PLAN.md. Prefer small changes and no new dependencies."

@@ -7,7 +7,8 @@ function references(texts, repository, except = []) {
   const found = new Map(), left = new Set(except.map(number => (repository + '#' + number).toLowerCase()));
   for (const text of texts) for (const [, linked, named, number] of String(text ?? '').matchAll(REFERENCE)) {
     const name = linked || named || repository, key = (name + '#' + number).toLowerCase();
-    if (!left.has(key) && !found.has(key) && found.size < MOST) found.set(key, {repository:name.toLowerCase() === repository.toLowerCase() ? repository : name, number:+number});
+    const own = name.toLowerCase() === repository.toLowerCase();
+    if (!left.has(key) && !found.has(key) && found.size < MOST) found.set(key, {repository:own ? repository : name, number:+number, ...(own && {own})});
   }
   return [...found.values()];
 }
@@ -32,19 +33,20 @@ function merge(pull) {
 }
 
 // Only these fixed words, numbers, dates and commits. No title, text or name from another repository gets in.
-function words({repository, number}, found) {
-  const name = repository + '#' + number;
+// Without a repository in front, it is the one of the workflow.
+function words({repository, number, own}, found) {
+  const name = (own ? '' : repository) + '#' + number;
   if (!found) return name + ': CX cannot read it. It does not exist, or the login of this workflow has no access';
   if (found.__typename === 'PullRequest') return name + ': pull request, ' + (found.merged ? merge(found) : found.state === 'OPEN' ? 'open' : 'closed without a merge' + day(found.closedAt));
   if (found.state !== 'CLOSED') return name + ': issue, open';
   const reason = {NOT_PLANNED:'closed as not planned', DUPLICATE:'closed as a duplicate'}[found.stateReason] || 'closed as completed';
   const closer = found.closed?.nodes?.at(-1)?.closer;
   const head = name + ': issue, ' + reason + day(found.closedAt);
-  if (closer?.__typename === 'PullRequest' && pullName(closer)) return head + ' by pull request ' + pullName(closer) + (closer.merged ? ', which was ' + merge(closer) : ', which is not merged');
+  if (closer?.__typename === 'PullRequest' && pullName(closer)) return head + ' by pull request ' + (own && pullName(closer).toLowerCase().startsWith(repository.toLowerCase() + '#') ? '#' + closer.number : pullName(closer)) + (closer.merged ? ', which was ' + merge(closer) : ', which is not merged');
   if (closer?.__typename === 'Commit' && commit(closer.oid)) return head + ' by ' + commit(closer.oid);
   // CX itself merges first and closes the issue afterwards. Then GitHub names no reason, but the pull request names the issue.
   const pulls = (found.named?.nodes || []).map(node => node?.source).filter(pull => pull?.__typename === 'PullRequest' && pull.merged && pullName(pull)?.toLowerCase().startsWith(repository.toLowerCase() + '#'));
-  return head + ', not by a pull request itself' + (pulls.length ? '. Merged pull requests that name it: ' + pulls.slice(-2).map(pull => '#' + pull.number + ' ' + merge(pull)).join('; ') : '');
+  return head + '. GitHub names no pull request that closed it' + (pulls.length ? '. Merged pull requests that name it: ' + pulls.slice(-2).map(pull => '#' + pull.number + ' ' + merge(pull)).join('; ') : '');
 }
 
 async function lookUp(execute, rows, {signal, now = () => new Date()} = {}) {
@@ -59,4 +61,14 @@ async function lookUp(execute, rows, {signal, now = () => new Date()} = {}) {
   return {at:now().toISOString().slice(0, 16) + 'Z', states:rows.map((row, i) => words(row, answer.data['r' + i]?.issueOrPullRequest))};
 }
 
-module.exports = {references, lookUp, MOST};
+// Commits and pull requests that only GitHub names for another repository, which can be private. They help to decide, but what
+// an assistant writes can become public.
+function hide(text, looked) {
+  const lines = (looked?.states || []).filter(line => typeof line === 'string' && !line.startsWith('#')), named = new Set(lines.map(line => line.slice(0, line.indexOf(':')).toLowerCase()));
+  const facts = lines.map(line => line.slice(line.indexOf(':'))).join(' ');
+  const commits = facts.match(/\b[0-9a-f]{40}\b/g) || [], pulls = new Set((facts.match(/[\w-]+\/[\w.-]+#\d+/g) || []).map(name => name.toLowerCase()).filter(name => !named.has(name)));
+  return String(text).replace(/\b[0-9a-f]{7,40}\b/gi, found => commits.some(commit => commit.startsWith(found.toLowerCase())) ? '(a commit)' : found)
+    .replace(/(?:https:\/\/github\.com\/)?([\w-]+\/[\w.-]+)(?:#|\/(?:pull|issues)\/)(\d+)\b/g, (found, name, number) => pulls.has((name + '#' + number).toLowerCase()) ? '(a pull request)' : found);
+}
+
+module.exports = {references, lookUp, hide, MOST};

@@ -1707,14 +1707,20 @@ class Menu(Case):
         channel, _ = await bot.open_channel('codex', str(self.project), 'work', title='Work')
         talk, record = bot.talks[channel], bot.store.state['channels'][channel]
         await self.until(lambda: not bot.occupied(channel))
-        self.assertTrue(bot.at_rest())
-        talk.driver = mock.Mock(joined=False, busy=True)
-        self.assertFalse(bot.at_rest() or bot.at_rest(patient=False))  # It works for the phone.
+        self.assertTrue(await bot.at_rest())
+        talk.driver = mock.Mock(joined=False, busy=True, activity=mock.AsyncMock(return_value=[]))
+        self.assertFalse(await bot.at_rest() or await bot.at_rest(patient=False))  # It works for the phone.
+        # Its answer is over, and a server or a workflow goes on in a container that ends with the bot.
+        talk.driver = mock.Mock(joined=False, busy=False, finishing=0, activity=mock.AsyncMock(return_value=['npm run dev']))
+        with mock.patch.object(bot, 'occupied', return_value=False):
+            self.assertFalse(await bot.at_rest() or await bot.at_rest(patient=False))
+            talk.driver.activity.return_value = []
+            self.assertTrue(await bot.at_rest())
         talk.driver = mock.Mock(joined=True, busy=True)
-        self.assertFalse(bot.at_rest())
-        self.assertTrue(bot.at_rest(patient=False))  # The terminal goes on without the bot.
+        self.assertFalse(await bot.at_rest())
+        self.assertTrue(await bot.at_rest(patient=False))  # The terminal goes on without the bot.
         record['pending'] = dict(a=dict(state='queued'))
-        self.assertFalse(bot.at_rest(patient=False))
+        self.assertFalse(await bot.at_rest(patient=False))
         record['pending'], talk.driver = {}, None
 
     async def test_revive_hides_other_projects_and_loads_history(self):
