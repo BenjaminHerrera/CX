@@ -14,11 +14,22 @@ let passed = 0;
 async function test(name, fn) { await fn(); console.log('PASS ' + name); passed++; }
 
 // A board with 100 cards per page. `cards` maps issues to [column, open, repository].
-function github(cards, {columns = ['Backlog','Todo','In Progress','Blocking','In review','Done'], fail} = {}) {
-  const log = [], options = columns.map(name => ({id:'o-' + name, name}));
-  return {log, cards, execute: async (argv, {input}) => {
+function github(cards, {columns = ['Backlog','Todo','In Progress','Blocking','In review','Done'], fail, pulls = {}, linkFail} = {}) {
+  const log = [], options = columns.map(name => ({id:'o-' + name, name})), linked = [], changes = {};
+  return {log, cards, linked, changes, execute: async (argv, {input}) => {
     assert.deepEqual(argv.slice(-6), ['gh','api','graphql','--include','--input','-']);
-    const {query, variables} = JSON.parse(input);
+    const {query, variables} = JSON.parse(input), data = value => ({code:0, out:JSON.stringify({data:value})});
+    if (/closedByPullRequestsReferences|addCloseIssueReferences/.test(query) && linkFail?.current) return {code:1, out:JSON.stringify({errors:[linkFail.current]})};
+    if (query.includes('closedByPullRequestsReferences')) {
+      assert.deepEqual([variables.owner, variables.name], ['o','r']);
+      return data({repository:{issue:{id:'n-' + variables.issue, state:cards[variables.issue][1] === false ? 'CLOSED' : 'OPEN',
+        closedByPullRequestsReferences:{nodes:linked.filter(([issue]) => issue === variables.issue).map(([, pull]) => ({id:'p-' + pull}))}}, pullRequest:{id:'p-' + variables.pull, merged:!pulls[variables.pull]}}});
+    }
+    if (query.includes('addCloseIssueReferences')) {
+      linked.push([Number(variables.issue.slice(2)), Number(variables.pulls[0].slice(2))]);
+      return data({});
+    }
+    if (query.includes('STATUS_CHANGED')) return data({node:{content:{timelineItems:{nodes:changes[variables.item.slice(2)] || []}}}});
     if (fail?.current && (!fail.moves || query.startsWith('mutation'))) return {code:1, out:(fail.headers || '') + JSON.stringify({errors:[fail.current]})};
     if (query.startsWith('mutation')) {
       const number = Number(variables.item.slice(2)), name = options.find(row => row.id === variables.option).name;
@@ -153,6 +164,83 @@ async function main() {
     plain.later(6);
     await plain.source();
     assert.deepEqual([plain.hub.cards[1][0], plain.batch.refused], ['Todo', undefined]);
+  });
+  // Finished issues with the pull requests 11, 12, ... as CX leaves them.
+  const finish = (batch, ...numbers) => { batch.plan = numbers.map(issue => {
+    const workflowId = randomUUID(), child = path.join(home, workflowId);
+    fs.mkdirSync(child, {mode:0o700});
+    fs.writeFileSync(path.join(child,'state.json'), JSON.stringify({status:'completed', github:{pr:issue + 10, merge:{commit:'c'}}}));
+    return {issue, workflowId, outcome:'merged', dependencies:[], overlaps:[]};
+  }); };
+  await test('finished issues are linked to their pull requests, once and only when they are closed', async () => {
+    const world = setup({1:['In review',false], 2:['In review',true], 3:['In review',false], 4:['In review',false]}, {pulls:{13:'not merged'}}), {batch, hub, source, notes, later} = world;
+    finish(batch, 1, 2, 3, 4);
+    fs.rmSync(path.join(home, batch.plan[3].workflowId), {recursive:true});  // Its history was removed.
+    await source(true);
+    assert.deepEqual([hub.linked, hub.cards[1][0], hub.cards[2][0]], [[[1,11]], 'Done', 'Done']);
+    assert.deepEqual(notes.filter(([kind]) => kind === 'pull-linked'), [['pull-linked', {issue:1, pull:11}]]);
+    for (let look = 0; look < 5; look++) { later(6); await source(true); }
+    assert.deepEqual(hub.linked, [[1,11]]);
+    assert.equal(await boards.linkPull(hub.execute, 'o/r', 2, 12), 'open');  // Open again since the board was read
+    hub.cards[2][1] = false;  // Closed much later
+    for (let look = 0; look < 6; look++) { later(6); await source(true); }
+    assert.deepEqual(hub.linked, [[1,11],[2,12]]);
+    assert.deepEqual(batch.board.links, {1:{pull:11,done:true}, 2:{pull:12,done:true}, 3:{pull:13,done:true}});
+    assert.equal(source.waits(), false);
+    // Somebody has linked it already.
+    const known = setup({1:['Done',false]});
+    finish(known.batch, 1);
+    known.hub.linked.push([1,11]);
+    await known.source(true);
+    assert.deepEqual([known.hub.linked.length, known.batch.board.links, known.source.waits()], [1, {1:{pull:11,done:true}}, false]);
+  });
+  await test('a card that an automation moves because of the link goes back, and one that the owner moves stays', async () => {
+    for (const [wasAutomated, project, expected] of [[true,'p','Done'], [false,'p','In Progress'], [true,'other','In Progress']]) {
+      const {batch, hub, source, clock} = setup({1:['In review',false]});
+      finish(batch, 1);
+      await source(true);
+      assert.equal(hub.cards[1][0], 'Done');
+      assert.equal(source.waits(), true);  // The queue does not end before the card is right.
+      hub.cards[1][0] = 'In Progress';
+      hub.changes[1] = [{createdAt:new Date(clock.now - 60000).toISOString(), status:'Done', wasAutomated:false, project:{id:'p'}},
+        {createdAt:new Date(clock.now + 2000).toISOString(), status:'In Progress', wasAutomated, project:{id:project}}];
+      clock.now += 5000;
+      await source();
+      assert.equal(hub.cards[1][0], 'In Progress');  // Too early to tell
+      clock.now += 16000;
+      await source();
+      assert.deepEqual([hub.cards[1][0], batch.board.links[1], source.waits()], [expected, {pull:11,done:true}, false]);
+      // From now on the card belongs to the owner.
+      hub.cards[1][0] = 'In Progress';
+      clock.now += 400000;
+      await source();
+      assert.equal(hub.cards[1][0], 'In Progress');
+    }
+  });
+  await test('a link that GitHub refuses holds nothing up and is said once', async () => {
+    const linkFail = {current:{type:'FORBIDDEN', message:'Resource not accessible by personal access token'}};
+    const {batch, hub, source, notes, later} = setup({1:['In review',false], 2:['In review',false], 3:['Todo']}, {linkFail});
+    finish(batch, 1, 2);
+    assert.equal(await source(true), true);  // The new card joins as always.
+    for (let look = 0; look < 8; look++) { later(6); await source(true); }
+    assert.deepEqual(notes.filter(([kind]) => /error/.test(kind)), [['link-error', {reason:'The GitHub token may not link pull requests to issues'}]]);
+    assert.deepEqual([batch.board.error, batch.board.failed, hub.cards[1][0], hub.cards[2][0], hub.linked], [undefined, undefined, 'Done', 'Done', []]);
+    assert.equal(source.waits(), false);
+    // One failure can pass.
+    const other = setup({1:['In review',false]}, {linkFail:linkFail});
+    linkFail.current = {message:'Something went wrong'};
+    finish(other.batch, 1);
+    await other.source(true);
+    assert.equal(other.batch.board.linkError, undefined);
+    linkFail.current = null;
+    other.later(6);
+    await other.source(true);
+    assert.deepEqual([other.hub.linked, other.notes.some(([kind]) => kind === 'link-error')], [[[1,11]], false]);
+  });
+  await test('many finished issues are linked over several looks', async () => {
+    const numbers = Array.from({length:23}, (_, index) => index + 1), {batch, hub, source, later} = setup(Object.fromEntries(numbers.map(number => [number, ['Done',false]])));
+    finish(batch, ...numbers);
+    for (const count of [10, 20, 23]) { await source(true); assert.equal(hub.linked.length, count); later(1); }
   });
   await test('issues of another queue are left to it', async () => {
     const {dir, batch, source} = setup({1:['Todo'], 2:['Todo'], 3:['Todo']});

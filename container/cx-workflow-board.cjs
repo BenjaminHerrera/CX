@@ -33,15 +33,23 @@ const ITEMS = `query($owner:String!,$number:Int!,$after:String){repositoryOwner(
   content{... on Issue{number state repository{nameWithOwner}}}}}}}}}`;
 const MOVE = `mutation($project:ID!,$item:ID!,$field:ID!,$option:String!){updateProjectV2ItemFieldValue(
  input:{projectId:$project,itemId:$item,fieldId:$field,value:{singleSelectOptionId:$option}}){projectV2Item{id}}}`;
+// GitHub fills its column "Linked pull requests" from closing references only.
+const PAIR = `query($owner:String!,$name:String!,$issue:Int!,$pull:Int!){repository(owner:$owner,name:$name){
+ issue(number:$issue){id state closedByPullRequestsReferences(first:100,includeClosedPrs:true){nodes{id}}} pullRequest(number:$pull){id merged}}}`;
+const LINK = `mutation($issue:ID!,$pulls:[ID!]!){addCloseIssueReferences(input:{issueId:$issue,pullRequestIds:$pulls}){issue{number}}}`;
+const CHANGES = `query($item:ID!){node(id:$item){... on ProjectV2Item{content{... on Issue{
+ timelineItems(last:20,itemTypes:[PROJECT_V2_ITEM_STATUS_CHANGED_EVENT]){nodes{... on ProjectV2ItemStatusChangedEvent{createdAt status wasAutomated project{id}}}}}}}}}`;
 
-async function graphql(execute, query, variables) {
+const BOARD = {denied:'The GitHub token cannot use project boards. A classic token needs the scope "project"', refused:'GitHub refused the board: ', subject:'the board'};
+const PULL = {denied:'The GitHub token may not link pull requests to issues', refused:'GitHub refused the link: ', subject:'the link'};
+async function graphql(execute, query, variables, words = BOARD) {
   const result = await execute(['gh','api','graphql','--include','--input','-'], {githubRead:!query.startsWith('mutation'), keepErrors:true, timeout:30000, input:JSON.stringify({query, variables})});
   if (result.code === 4 && !result.out.trim()) throw Object.assign(Error(NO_LOGIN), {scope:true});
   // The headers say how long a limit lasts.
   const [, headers = '', text] = /^(HTTP\/[\s\S]*?\r?\n)\r?\n([\s\S]*)$/.exec(result.out) || [, '', result.out];
   let answer;
   try { answer = JSON.parse(text); }
-  catch { throw Error('GitHub did not answer the request for the board' + (ghReason(result.err) ? ' (' + ghReason(result.err) + ')' : '')); }
+  catch { throw Error('GitHub did not answer the request for ' + words.subject + (ghReason(result.err) ? ' (' + ghReason(result.err) + ')' : '')); }
   if (answer.errors?.length || result.code !== 0) {
     const reason = publicReason(answer.errors?.[0]?.message || answer.message || 'unknown error');
     if (anonymous(reason)) {
@@ -49,9 +57,9 @@ async function graphql(execute, query, variables) {
       throw Object.assign(error, {scope:error.message === NO_LOGIN});
     }
     // The time is no part of the text. It is different each time, and the owner would hear about the same problem again.
-    if (/rate limit/i.test(reason)) throw Object.assign(Error('GitHub limits the requests for the board'), {rateLimited:true, retryAt:retryTime(headers)});
+    if (/rate limit/i.test(reason)) throw Object.assign(Error('GitHub limits the requests for ' + words.subject), {rateLimited:true, retryAt:retryTime(headers)});
     const scope = answer.errors?.some(row => row.type === 'INSUFFICIENT_SCOPES') || /scope|resource not accessible/i.test(reason);
-    throw Object.assign(Error(scope ? 'The GitHub token cannot use project boards. A classic token needs the scope "project"' : 'GitHub refused the board: ' + reason), {scope});
+    throw Object.assign(Error(scope ? words.denied : words.refused + reason), {scope});
   }
   return answer.data;
 }
@@ -125,5 +133,22 @@ async function moveCards(execute, board, stages) {
   return moved;
 }
 
+// Only after the merge, when the issue is closed: a link from before would close it at the merge, ahead of the checks of CX.
+async function linkPull(execute, repository, number, pull) {
+  const [owner, name] = repository.split('/');
+  const {issue, pullRequest} = (await graphql(execute, PAIR, {owner, name, issue:number, pull}, PULL)).repository || {};
+  if (issue?.state !== 'CLOSED' || !pullRequest?.merged) return 'open';
+  if (issue.closedByPullRequestsReferences.nodes.some(row => row?.id === pullRequest.id)) return 'known';
+  await graphql(execute, LINK, {issue:issue.id, pulls:[pullRequest.id]}, PULL);
+  return 'linked';
+}
+
+// An automation of the board can answer a link by moving the card, for example to "In Progress". What a person did is left alone.
+async function movedByAutomation(execute, board, card, since) {
+  const rows = (await graphql(execute, CHANGES, {item:card.item})).node?.content?.timelineItems?.nodes || [];
+  const last = rows.filter(row => row?.project?.id === board.id).at(-1);
+  return !!last?.wasAutomated && last.status === card.column && Date.parse(last.createdAt) >= since;
+}
+
 const stageDigest = stages => createHash('sha256').update(JSON.stringify([...stages])).digest('hex').slice(0,16);
-module.exports = {parseBoard, readBoard, eligible, wanted, overview, columnFor, moveCards, stageDigest};
+module.exports = {parseBoard, readBoard, eligible, wanted, overview, columnFor, moveCards, linkPull, movedByAutomation, stageDigest};

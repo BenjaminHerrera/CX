@@ -1619,6 +1619,8 @@ def batch_snapshot(store, identity, isolated=None):
                                  error=display_text(batch['board'].get('error') or '', 240) or None, next=display_text(batch['board'].get('next') or '', 40) or None,
                                  taken=[display_text(name, 60) for name in batch['board'].get('taken') or []][:20],
                                  left={display_text(name, 60): numbers[:50] for name, numbers in list((batch['board'].get('left') or {}).items())[:20]})
+        if batch['board'].get('linkError'):
+            snapshot['board']['linkError'] = display_text(batch['board']['linkError'], 240)
         if isinstance(others, dict) and others:
             snapshot['board']['others'] = {display_text(name, 200): numbers[:50] for name, numbers in list(others.items())[:20]}
     if isinstance(batch.get('outage'), dict):
