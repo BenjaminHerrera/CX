@@ -912,8 +912,13 @@ class Queue:
             if asks and not value.get('given'):  # Whoever saved it relies on it.
                 self.incident('held', item['subject'], digest([number, value['at']]), f'{self.name(item)} asks something else now, or its brief was changed. So CX has not given the saved answer "{words(value["text"], 300)}". '
                               f'The question now: {words(item["row"]["question"]["text"], 500) if (item["row"] or {}).get("question") else "see its card"}', item, owner=True)
+        self.watch_for(now)
+
+    def watch_for(self, now):
+        """Tell the queue which issues the saved answers wait for."""
+        record = self.record
         # Also those of an answer that was just given. The queue must not end before the issue goes on.
-        wanted = list(dict.fromkeys(name for value in held.values() for name in value['after']))[:20]
+        wanted = list(dict.fromkeys(name for value in (record.get('held') or {}).values() for name in value['after']))[:20]
         # A queue of an older version does not know this. It is told after it has moved. One that does not run reads it at its start.
         if (record['kind'] == 'batch' and record.get('watch') is not None and record['watch'] != wanted
                 and now - record.get('watchAsked', 0) > (60 if record.get('watchFor') != wanted else 600) and (record.get('watchFor') != wanted or record.get('alive'))):
@@ -1156,7 +1161,8 @@ class Queue:
         after, text = prerequisites([re.sub(r'\band\b', ' ', said[1])]), words(said[2], 2000)
         may_wait(self, self.items, item['issue'], after)
         self.record.setdefault('held', {})[str(item['issue'])] = dict(workflow=item['id'], question=question['id'], revision=question['revision'], text=text, after=after, by='assistant', at=now)
-        self.record['watched'] = None  # What was found before is from before this decision. See keep_held().
+        self.record['watched'] = None  # What was found before is from before this decision.
+        self.watch_for(now)  # Before its batch is started again. Without this, the batch has nothing to do and ends at once.
         self.store.event(self.record, 'held', issue=item['issue'], by='assistant', question=question['id'], after=after, text=words(text, 300))
         self.incident('held', 'queue', secrets.token_hex(4), f'The assistant has decided that {self.name(item)} waits. CX gives its answer once, as soon as {", ".join(after)} {"is" if len(after) == 1 else "are"} merged and closed: "{words(text, 700)}" '
                                                             f'To decide differently, answer the question yourself, or take it back: cx workflows supervise {self.record["id"][:8]} --answer {item["issue"]} --withdraw', owner=True)
