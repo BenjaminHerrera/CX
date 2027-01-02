@@ -1077,6 +1077,28 @@ def release(history, item):
             gate.unlink()
 
 
+def orphaned_queues(home, selected, workflows, whole):
+    """The queues that have nothing left after this deletion."""
+    batch_of = lambda item: (item['state'] or item['display'] or {}).get('batchId')
+    found = {batch.name for batch in whole}
+    for item in selected.values():  # Without its environment, a batch has no files that could say so.
+        batch = batch_of(item)
+        if (isinstance(batch, str) and UUID.fullmatch(batch) and not any(batch_of(other) == batch for i, other in workflows.items() if i not in selected)
+                and not (item['store'] and exists(item['store']/'workflows'/'batches'/batch))):
+            found.add(batch)
+    for file in children(home/'supervisor') if exists(home/'supervisor') else ():
+        if file.suffix != '.json' or not UUID.fullmatch(file.stem):
+            continue
+        with contextlib.suppress(OSError, ValueError, TypeError):  # A damaged one belongs to nobody for sure.
+            queue = record(file)
+            members = queue.get('workflows')
+            if queue.get('kind') == 'workflows' and queue.get('active') and isinstance(members, list) and set(members) & set(selected):
+                left = {i for i in members if i not in selected}
+                if not any(exists(item['registry']/(i+'.json')) or item['store'] and exists(item['store']/'workflows'/i) for i in left for item in selected.values()):
+                    found.add(file.stem)
+    return sorted(found)
+
+
 def release_queue(home, identity, patience=30):
     """Tell the supervisor that a queue was deleted. Otherwise, it would report again and again that it cannot find it."""
     file = home/'supervisor'/(identity+'.json')
@@ -1099,7 +1121,7 @@ def release_queue(home, identity, patience=30):
                 queue.update(active=False, places=None)
                 store.event(queue, 'stopped', by='deletion')
                 store.write(file.name, queue)
-    except (OSError, ValueError, AttributeError, Problem):
+    except (OSError, ValueError, AttributeError, TypeError, KeyError, Problem):
         return False  # The work is ended already. A damaged record of the supervisor must not stop the deletion halfway.
     return True
 
@@ -1407,8 +1429,8 @@ def plan_deletion(home, environment, request, stack, helper):
         for item in selected.values():
             if item['state']:
                 mark_deleting(item)
-        left = [f'CX still looks after the deleted queue {batch.name[:8]}. Run: cx workflows supervise {batch.name[:8]} --stop'
-                for batch in sorted(whole) if not release_queue(home, batch.name)]
+        left = [f'CX still looks after the deleted queue {name[:8]}. Run: cx workflows supervise {name[:8]} --stop'
+                for name in orphaned_queues(home, selected, workflows, whole) if not release_queue(home, name)]
         for item in owners.values():
             if item['id'] not in selected or any(file.suffix == '.starting' for file, _ in item['claims']):
                 release(home/'history'/item['agent'], item)

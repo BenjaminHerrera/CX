@@ -264,8 +264,7 @@ def queue_row(batch, context, members):
     parts += [f'{sum(value in OVER for value in status)} ended'] if any(value in OVER for value in status) else []
     return dict(kind='queue', agent=members[0]['agent'], id=batch, batchId=batch, workflow_context=context, name=f'Queue {batch[:8]} · ' + ' · '.join(parts), project='',
                 updated=max(float(row.get('updated') or 0) for row in members), archived=all(row.get('archived') for row in members),
-                unread=any(row.get('unread') for row in members), status='ended' if not asks and not rest else 'open', tree=('queue', context, batch),
-                started=min((row['started'] for row in members if row.get('started')), default=None), ended=None)
+                unread=any(row.get('unread') for row in members), status='ended' if not asks and not rest else 'open', tree=('queue', context, batch), **span(members))
 
 
 def queue_session(home, batch):
@@ -295,8 +294,7 @@ def beneath(headers):
     """What the row of a conversation says about the workflows below it."""
     if len(headers) == 1:
         return dict(workflow_status=headers[0]['status'], **{name: headers[0][name] for name in ('phase', 'started', 'ended')})
-    return dict(workflow_status='ended' if all(row['status'] in OVER for row in headers) else 'open', phase='',
-                started=min((row['started'] for row in headers if row.get('started')), default=None), ended=None)
+    return dict(workflow_status='ended' if all(row['status'] in OVER for row in headers) else 'open', phase='', **span(headers))
 
 
 def grouped(native, projections, expanded, predicate, sort_key, reverse=False, searching=False, skip=None):
@@ -790,18 +788,28 @@ def read_all_projections(data_home):
         return []
 
 
+def timestamp(value):
+    if type(value) in (float, int):
+        return datetime.datetime.fromtimestamp(value, datetime.timezone.utc)
+    if isinstance(value, str) and value.endswith('Z'):
+        value = value[:-1]+'+00:00'
+    return datetime.datetime.fromisoformat(value)
+
+
+def span(rows):
+    """When the first of these workflows started, and when the last one ended. None while one goes on, or if a time is unknown."""
+    def of(choose, values):
+        try:
+            return choose(values, key=timestamp)
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+    over = all(row['status'] in OVER and row.get('ended') for row in rows)
+    return dict(started=of(min, [row['started'] for row in rows if row.get('started')]), ended=of(max, [row['ended'] for row in rows]) if over else None)
+
+
 def elapsed_seconds(start, end=None):
-    from datetime import datetime, timezone
-
-    def timestamp(value):
-        if type(value) in (float, int):
-            return datetime.fromtimestamp(value, timezone.utc)
-        if isinstance(value, str) and value.endswith('Z'):
-            value = value[:-1]+'+00:00'
-        return datetime.fromisoformat(value)
-
     try:
-        finish = timestamp(end) if end is not None else datetime.now(timezone.utc)
+        finish = timestamp(end) if end is not None else datetime.datetime.now(datetime.timezone.utc)
         return max(0, int((finish - timestamp(start)).total_seconds()))
     except (TypeError, ValueError, OverflowError, OSError):
         return None
