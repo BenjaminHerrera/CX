@@ -547,6 +547,21 @@ for(const platform of ['codex','claude']){
   assert.equal(recovered.corrections,1);
   assert.equal(recovered.next,'review');
   assert.equal(recovered.active,null);
+  await workflow.main(['recover',state.id,'--reconciled']);
+  assert.equal(JSON.parse(fs.readFileSync(file)).corrections,1,'The round comes back once');
+ });
+ await test(platform+' returns the round of a worker without a commit only once, also if the review waits for GitHub',async()=>{
+  const tip=git(['rev-parse','HEAD']),base=git(['commit-tree',tip+'^{tree}','-m','Base']),ids=[];
+  const state=Object.assign(fixture({...baseBrief,platform}),{base,implemented:true,corrections:3,feedback:'',checks:[{name:'node',head:tip,code:0}],
+   preset:{posted:true,plan:{sources:{}},rounds:2,roundStartHead:tip,work:'w1',review:{head:tip,revision:1,round:1,failedChecks:['node']}}});
+  state.active={id:randomUUID(),phase:'review',head:tip};
+  fs.writeFileSync(path.join(storage,state.id,'issue.json'),'{}');
+  const backend={publishRound:async()=>({checks:{required:[],successful:false}}),postReview:async()=>{}};
+  for(let look=0;look<3;look++){
+   assert.equal((await workflow.reviewIssue(state,backend,tip,undefined,async(_,role)=>{ids.push(role);return {head:tip,summary:'Fine',findings:[],notes:[]};})).action,'wait');
+   assert.equal(state.corrections,2);
+  }
+  assert.deepEqual(ids,['reviewer']);
  });
 }
 await test('duplicate delivery ignores observation time, same-head CI attempts differ',async()=>{

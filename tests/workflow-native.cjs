@@ -12,6 +12,15 @@ const {native, capabilities, captureIdentity, run, main} = require('../container
 const workflowSessions = require('../container/cx-workflow-sessions.cjs');
 
 if (process.env.CX_NATIVE_WORKFLOW !== '1') {
+  // The simulated GitHub needs no native CLI, so it is always checked.
+  const g={head:'a'.repeat(40),attempt:1,reads:[],seen:{}},repo='/repos/fixture/cx-workflow',ask=(reader,route)=>githubAnswer(g,repo+route,reader);
+  const moment=reader=>[ask(reader,'/commits/'+g.head+'/status').state,ask(reader,'/commits/'+g.head+'/check-runs').check_runs[0].status,ask(reader,'/actions/runs').workflow_runs[0].run_attempt];
+  for(const reader of ['workflow','watcher'])ask(reader,'/pulls/26');
+  const before=moment('workflow');
+  g.attempt=2;
+  assert.deepEqual([before,moment('workflow')],[['pending','in_progress',1],['pending','in_progress',1]]);
+  ask('workflow','/pulls/26');
+  assert.deepEqual([moment('workflow'),moment('watcher')],[['success','completed',2],['pending','in_progress',1]]);
   console.log('SKIP native workflow: set CX_NATIVE_WORKFLOW=1 to use disposable homes and loopback providers.');
   process.exit(0);
 }
@@ -30,31 +39,40 @@ const server = http.createServer((request, response) => handle(request, response
   response.destroy();
 }));
 
+// One query of a reader needs several requests. All of them show the same moment: a new attempt counts from the next query on,
+// which begins with the pull request. Otherwise, a check could have ended in one answer and still run in the next.
+function githubAnswer(g,route,reader) {
+  const repo='/repos/fixture/cx-workflow';
+  g.reads.push(route);
+  if(route===repo+'/pulls/26')g.seen[reader]=g.attempt;
+  const attempt=g.seen[reader]??=g.attempt,active=attempt===1;
+  const check={id:100,name:'Fixture CI',head_sha:g.head,app:{id:10},
+    status:active?'in_progress':'completed',conclusion:active?null:'success',started_at:'2026-01-01T00:00:00Z'};
+  let value;
+  if(route===repo)value={full_name:'fixture/cx-workflow'};
+  else if(route===repo+'/git/ref/heads/native/github')value={object:{sha:g.head}};
+  else if(route===repo+'/branches/main')value={protected:false};
+  else if(route===repo+'/rules/branches/main')value=[];
+  else if(route===repo+'/pulls/26')value={number:26,node_id:'PR_fixture',head:{sha:g.head,ref:'native/github',repo:{full_name:'fixture/cx-workflow'}},
+    base:{ref:'main',sha:g.head},body:'Refs #25',draft:true,state:'open',merged:false,mergeable_state:'clean',html_url:'https://github.com/fixture/cx-workflow/pull/26'};
+  else if(route===repo+'/issues/25')value={state:'open'};
+  else if(route===repo+'/commits/'+g.head+'/status')value={sha:g.head,state:active?'pending':'success'};
+  else if(route===repo+'/commits/'+g.head+'/statuses')value=[];
+  else if(route===repo+'/commits/'+g.head+'/check-runs')value={check_runs:[check]};
+  else if(route===repo+'/actions/runs')value={workflow_runs:[{id:50,workflow_id:1,run_attempt:attempt,head_sha:g.head,status:check.status,conclusion:check.conclusion,name:'Fixture CI'}]};
+  else if(route===repo+'/actions/runs/50/jobs')value={jobs:[{...check,check_run_url:'https://api.github.com/repos/fixture/cx-workflow/check-runs/100'}]};
+  else if(route.endsWith('/comments')||route.endsWith('/reviews'))value=[];
+  else throw Error('Unexpected GitHub fixture route: '+route);
+  return value;
+}
+
 async function handle(request, response) {
   if(request.url.startsWith('/repos/')) {
     assert.ok(githubCase, 'GitHub requests require an explicit fixture');
     assert.equal(request.method, 'GET', 'Native event fixture permits no GitHub writes');
     assert.equal(request.headers.authorization, 'Bearer disposable-github-credential');
-    const url=new URL(request.url,'http://fixture'),route=decodeURIComponent(url.pathname),g=githubCase;
-    g.reads.push(route);
-    const active=g.attempt===1,repo='/repos/fixture/cx-workflow';
-    const check={id:100,name:'Fixture CI',head_sha:g.head,app:{id:10},
-      status:active?'in_progress':'completed',conclusion:active?null:'success',started_at:'2026-01-01T00:00:00Z'};
-    let value;
-    if(route===repo)value={full_name:'fixture/cx-workflow'};
-    else if(route===repo+'/git/ref/heads/native/github')value={object:{sha:g.head}};
-    else if(route===repo+'/branches/main')value={protected:false};
-    else if(route===repo+'/rules/branches/main')value=[];
-    else if(route===repo+'/pulls/26')value={number:26,node_id:'PR_fixture',head:{sha:g.head,ref:'native/github',repo:{full_name:'fixture/cx-workflow'}},
-      base:{ref:'main',sha:g.head},body:'Refs #25',draft:true,state:'open',merged:false,mergeable_state:'clean',html_url:'https://github.com/fixture/cx-workflow/pull/26'};
-    else if(route===repo+'/issues/25')value={state:'open'};
-    else if(route===repo+'/commits/'+g.head+'/status')value={sha:g.head,state:active?'pending':'success'};
-    else if(route===repo+'/commits/'+g.head+'/statuses')value=[];
-    else if(route===repo+'/commits/'+g.head+'/check-runs')value={check_runs:[check]};
-    else if(route===repo+'/actions/runs')value={workflow_runs:[{id:50,workflow_id:1,run_attempt:g.attempt,head_sha:g.head,status:check.status,conclusion:check.conclusion,name:'Fixture CI'}]};
-    else if(route===repo+'/actions/runs/50/jobs')value={jobs:[{...check,check_run_url:'https://api.github.com/repos/fixture/cx-workflow/check-runs/100'}]};
-    else if(route.endsWith('/comments')||route.endsWith('/reviews'))value=[];
-    else throw Error('Unexpected GitHub fixture route: '+route);
+    const url=new URL(request.url,'http://fixture'),route=decodeURIComponent(url.pathname);
+    const value=githubAnswer(githubCase,route,request.headers['x-fixture-reader']||'watcher');
     response.setHeader('Content-Type','application/json');response.end(JSON.stringify(value));return;
   }
   const chunks = [];
@@ -471,7 +489,7 @@ const a=process.argv.slice(2),i=a.indexOf('--method'),method=i<0?'GET':a[i+1];
 if(method!=='GET')throw Error('Fixture forbids GitHub writes');
 const route=a.find(x=>x.startsWith('/repos/fixture/cx-workflow'));
 if(!route)throw Error('Unexpected gh fixture arguments');
-fetch(new URL(route,process.env.CX_NATIVE_FIXTURE_ENDPOINT),{headers:{Authorization:'Bearer disposable-github-credential'}})
+fetch(new URL(route,process.env.CX_NATIVE_FIXTURE_ENDPOINT),{headers:{Authorization:'Bearer disposable-github-credential','X-Fixture-Reader':'workflow'}})
  .then(async r=>{const body=await r.text();process.stdout.write('HTTP/1.1 '+r.status+' Fixture\\r\\nContent-Type: application/json\\r\\n\\r\\n'+body);if(!r.ok)process.exitCode=1;})
  .catch(()=>{process.stderr.write('Fixture transport failed\\n');process.exitCode=1;});
 `,{mode:0o700});
@@ -489,7 +507,7 @@ fetch(new URL(route,process.env.CX_NATIVE_FIXTURE_ENDPOINT),{headers:{Authorizat
   consumer.brief.watch=['github','--repo','fixture/cx-workflow','--pr','26','--issue','25','--interval','10','--debounce','0'];
   const statePath=path.join(storage,consumer.id,'state.json'),watchPath=path.join(storage,consumer.id,'watch.json');
   fs.writeFileSync(statePath,JSON.stringify(consumer));
-  githubCase={head:actualHead,attempt:1,reads:[]};runtimeCase={platform,head:actualHead,changed:false};
+  githubCase={head:actualHead,attempt:1,reads:[],seen:{}};runtimeCase={platform,head:actualHead,changed:false};
   const timeout=setTimeout(()=>{main(['cancel',consumer.id]).catch(()=>{});},50000);
   const running=run(consumer.id);
   try{
