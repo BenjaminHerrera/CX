@@ -88,6 +88,7 @@ function fixtureAtomic(file,value){
  const fd=fs.openSync(temporary,'wx',0o600);try{fs.writeFileSync(fd,JSON.stringify(value));fs.fsyncSync(fd);}finally{fs.closeSync(fd);}fs.renameSync(temporary,file);
  const directory=fs.openSync(path.dirname(file),'r');try{fs.fsyncSync(directory);}finally{fs.closeSync(directory);}
 }
+const path_=(f,name)=>require('node:path').join(require('node:path').dirname(f.config.stateFile),name);
 function fixtureAppend(file,value){const fs=require('node:fs'),fd=fs.openSync(file,'a',0o600);try{fs.writeSync(fd,JSON.stringify(value)+'\n');fs.fsyncSync(fd);}finally{fs.closeSync(fd);}}
 function fakeGh(args,{status,body}) {
  const gzip=args.includes('Accept-Encoding: gzip');
@@ -1294,11 +1295,75 @@ jobs:
   assert.equal((await read(g)).afterDraft,undefined);
   assert.equal(await g.approve(),false);assert(g.world.draft&&!g.world.merged);
  }
- // Without the permission to merge, CX does not mark it ready, and says what to do.
+ // Without the permission to merge, CX does not mark it ready. It asks at once, so a queue goes on with the next issue.
  const g=make([skipped()]);g.state.brief.actions=['push','draft-pr'];await read(g);
  assert.equal(await g.approve(),false);
- assert(g.world.draft);assert.equal(g.state.status,'waiting');
- assert.match(g.state.waitReason,/^GitHub starts check ci, check test \(22\) only when .* Mark pull request #7 ready on GitHub$/);
+ assert(g.world.draft);assert.equal(g.state.status,'blocked');
+ assert.match(g.state.error,/^GitHub does not run the required check ci, test \(22\)\. .* while pull request #7 is a draft.*Mark it ready on GitHub and then answer here/);
+ g.world.draft=false;g.world.runs.push(workflowRun(60,ciFile,{ci:'success','test (22)':'success'}));
+ await read(g);assert(await g.approve());assert.deepEqual([g.state.status,g.world.merged],['completed',false]);
+});
+await test('a required check that never starts by itself leads to a question',async()=>{
+ const {draftWorkflows}=require('../container/cx-workflow-issue.cjs');
+ let time=Date.parse('2026-01-01T00:00:00Z');
+ const make=async(types,more='',runs=[])=>{
+  const f=fixture({options:{now:()=>time}});
+  f.state.preset={plan:{draftWorkflows:draftWorkflows([[ciFile,'on:\n  pull_request:\n    types: ['+types+']\njobs:\n  ci:\n    runs-on: x\n'+more]],'main')}};
+  f.state.brief.github.requiredChecks=['ci'];
+  Object.assign(f.world,{draft:true,requiredApp:15368,runs:[workflowRun(40,lintFile,{lint:'success'}),...runs]});
+  await f.backend.reconcile(f.state);f.consume();
+  assert.equal(await f.approve(),false);assert.deepEqual([f.world.draft,f.state.status],[false,'waiting']);
+  return Object.assign(f,{async look(){await f.backend.reconcile(f.state);f.consume();await f.approve();assert(!f.world.merged);return f.state.status==='blocked'?f.state.error:null;}});
+ };
+ const condition='    if: github.actor != 0\n',all='opened, synchronize, ready_for_review';
+ // The condition has nothing to do with the draft.
+ const again=await make(all,condition,[workflowRun(50,ciFile,{ci:'skipped'})]);
+ assert.equal(await again.look(),null,'The run for the ready pull request can still come');
+ again.world.runs.push(workflowRun(60,ciFile,{ci:'skipped'}));
+ assert.match(await again.look(),/^GitHub does not run the required check ci\. It was skipped again, although pull request #7 is no draft any more\. A condition \(if:\) in \.github\/workflows\/ci\.yml.*Change the condition/);
+ again.world.runs.push(workflowRun(70,ciFile,{ci:'success'}));await again.backend.reconcile(again.state);again.consume();
+ assert(await again.approve());assert(again.world.merged);
+ // Its workflow does not listen when the draft is marked ready.
+ const quiet=await make('opened, synchronize',condition,[workflowRun(50,ciFile,{ci:'skipped'})]);
+ time+=599000;assert.equal(await quiet.look(),null);time+=1000;
+ assert.match(await quiet.look(),/nothing has started it since\. Close the pull request on GitHub and open it again\. .*ready_for_review/);
+ // It started once, and there is a new commit.
+ for(const types of ['ready_for_review','opened, reopened, ready_for_review']){
+  const f=await make(types);
+  assert.equal(await f.look(),null);
+  f.world.runs.push(workflowRun(60,ciFile,{ci:'failure'}));assert.equal(await f.look(),null,'A worker looks at a failure');
+  Object.assign(f.world,{remote:c,local:c,runs:[workflowRun(70,lintFile,{lint:null})]});f.state.github.expectedRemote=c;
+  assert.equal(await f.look(),null,'Another check still runs');
+  f.world.runs=[workflowRun(70,lintFile,{lint:'success'})];
+  assert.match(await f.look(),/starts only when a draft is marked ready, and not for a new commit\. Convert pull request #7 to a draft on GitHub and mark it ready again\. .*synchronize/);
+  // The owner converts it. CX marks it ready then, and the check starts.
+  f.world.draft=true;await f.look();assert.equal(f.world.draft,false);
+  assert.equal(await f.look(),null);
+  f.world.runs.push(workflowRun(80,ciFile,{ci:'success'}));await f.backend.reconcile(f.state);f.consume();
+  assert(await f.approve());assert(f.world.merged);
+ }
+ // The run never comes for the same commit.
+ const lost=await make('ready_for_review');time+=600000;assert.match(await lost.look(),/Convert pull request #7 to a draft/);
+ // A check from somewhere else can still come, whatever the time.
+ for(const name of ['external','ci']){
+  const f=await make(all,condition,[workflowRun(50,ciFile,{ci:'skipped'})]);time+=900000;
+  f.state.brief.github.requiredChecks=['ci',name];if(name==='ci')f.world.statuses=[{context:'ci',state:'pending',id:9}];
+  assert.equal(await f.look(),null,name);assert.equal(f.state.status,'waiting');
+ }
+});
+await test('a waiting issue asks by itself if its required check does not start',async()=>{
+ const f=await remoteCrashFixture('merge','wait');
+ try{
+  const state=f.read(),{head}=f.config;
+  Object.assign(state,{status:'waiting',waitReason:'check ci',pending:[],seen:[]});
+  state.preset={posted:true,rounds:1,ledger:[],plan:{sources:{},draftWorkflows:[{file:ciFile,skips:true,ready:true,late:false,names:['ci'],starts:[]}]}};
+  state.brief.github.requiredChecks=['ci'];fixtureAtomic(f.config.stateFile,state);
+  fixtureAtomic(path_(f,'issue.json'),{title:'Fixture',body:'',comments:[],documents:{}});
+  fixtureAtomic(require('node:path').join(f.control,'view.json'),{requiredApp:15368,draft:false,runs:[workflowRun(60,ciFile,{ci:'skipped'})]});
+  const ended=await remoteResult(f.runtime.run(f.state.id),'question about the check');
+  assert.equal(ended.status,'blocked',ended.error);assert.match(ended.question.text,/^GitHub does not run the required check ci\. It was skipped again/);
+  assert.equal(f.lines(f.config.native).length,0);assert.equal(f.lines(f.config.calls).filter(row=>row.method!=='GET').length,0);assert(head);
+ }finally{await f.cleanup();}
 });
 await test('only the newest run of a workflow that is no longer skipped counts, also if it runs for a push as well',async()=>{
  const {draftWorkflows}=require('../container/cx-workflow-issue.cjs'),{failedRequired}=require('../container/cx-workflow');
@@ -2341,7 +2406,6 @@ for(const change of ['feedback','ci-attempt','local-head','brief-revision'])awai
 });
 // The watcher only makes CX notice changes sooner. Before CX 2.7.4, its end stopped the workflow.
 const watchEvents=f=>f.lines(path_(f,'events.jsonl')).filter(row=>row.kind==='watch-stopped');
-const path_=(f,name)=>require('node:path').join(require('node:path').dirname(f.config.stateFile),name);
 await test('a watcher that cannot start is started again, and the workflow goes on without it',async()=>{
  const fs=require('node:fs'),f=await remoteCrashFixture('merge','request',{async:'pending',pending:false});let running;
  try{

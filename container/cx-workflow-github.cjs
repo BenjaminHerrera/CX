@@ -169,10 +169,8 @@ function pendingRequirements(state) {
   if(checks?.unstarted)return NO_MACHINE+checks.unstarted.map(row=>JSON.stringify(row.name)).join(', ')+', so no test has run. '+
     (state.github.again?.refused==='token'?'Start it again on GitHub later, because the token of CX may not (Actions: write). ':state.github.again?.refused?'CX has started it again '+AGAIN_MOST+' times, and stops now. Start it again on GitHub. ':
       state.preset&&state.brief.actions.includes('merge')?'CX starts it again later. ':'Start it again on GitHub later. ')+(checks.unstarted.find(row=>row.reason)?'GitHub says: '+checks.unstarted.find(row=>row.reason).reason:'GitHub names no reason. Often the included minutes are used up, or a spending limit or a payment is the cause');
-  if(checks?.afterDraft&&!state.brief.actions.includes('merge'))return 'GitHub starts '+checks.afterDraft.map(name=>'check '+name).join(', ')+' only when the pull request is no draft any more. This issue stops before the merge, so CX does not mark it ready. Mark pull request #'+state.github.pr+' ready on GitHub';
-  const skipped=' (GitHub skipped it'+(state.github.snapshot.draft?'':'. If it does not start by itself, close pull request #'+state.github.pr+' on GitHub and open it again')+')';
   const missing=[...new Set((checks?.missing||[]).map(check=>'check '+check.context+(check.file?' ('+check.file+')':'')+
-    (checks.observations?.some(row=>row.notStarted&&matchesCheck(check,row))?skipped:'')))];
+    (checks.observations?.some(row=>row.notStarted&&matchesCheck(check,row))?' (GitHub skipped it)':'')))];
   for(const run of checks?.actions||[]) {
     if(run.status!=='completed'||run.conclusion!=='success')
       missing.push('Actions run '+run.id+' '+(run.conclusion||run.status));
@@ -192,7 +190,8 @@ function matchesCheck(check, row) {
 // Workflows for pull requests that GitHub can skip as a whole, or that start when a draft is marked ready.
 const draftWorkflows=state=>state.preset?.plan?.draftWorkflows||[];
 // After a draft was marked ready, the jobs for that can take a moment to appear. So long, CX does not merge without them.
-const READY_WAIT=120000;
+// If a required check has not started for so long, CX asks the owner.
+const READY_WAIT=120000,ASK_AFTER=600000;
 class NoCommitsError extends Error {}
 class GitHubError extends Error {
   constructor(message,status,response){
@@ -602,18 +601,21 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const commits=[...latestStatuses.values()].sort((a,b)=>a.id-b.id);
     const missing=unmet(required,observations,commits);
     const passed=actions.every(run=>run.status==='completed'&&run.conclusion==='success'),successful=missing.length===0&&passed;
-    // Checks that cannot come while the pull request is a draft. This only lets CX mark it ready. They have to pass before a merge.
-    // A name that begins with an expression can be any name.
-    const afterReady=check=>{
-      if(check.file||check.appId&&check.appId!==15368||!check.appId&&latestStatuses.has(check.context))return false;
-      const rows=observations.filter(row=>matchesCheck(check,row)),open=rows.filter(row=>row.status!=='completed'||row.conclusion!=='success');
-      if(rows.length)return open.length>0&&open.every(row=>row.notStarted);
-      return drafts.some(({file,late,names,starts})=>(names.includes(check.context)||starts.some(start=>check.context.startsWith(start)))&&
-        (draftRuns.find(run=>run.file===file)?.skipped??late));
+    // Checks that nothing starts for now: GitHub skipped their workflow, or starts it only when a draft is marked ready. While it
+    // is a draft, this lets CX mark it ready. Later, CX asks the owner. They have to pass before a merge in any case.
+    const origin=check=>{
+      if(check.file||check.appId&&check.appId!==15368||!check.appId&&latestStatuses.has(check.context))return;
+      const open=observations.filter(row=>matchesCheck(check,row)&&(row.status!=='completed'||row.conclusion!=='success'));
+      if(!open.every(row=>row.notStarted)||!open.length&&observations.some(row=>matchesCheck(check,row)))return;
+      // A name that begins with an expression can be any name. That is enough to mark a draft ready, but not for a question.
+      const row=drafts.find(({file,late,names,starts})=>(draftRuns.find(run=>run.file===file)?.skipped??late)&&
+        (names.includes(check.context)||starts.some(start=>(start||draft)&&check.context.startsWith(start))));
+      return row&&{context:check.context,file:row.file,run:draftRuns.find(run=>run.file===row.file)?.id||0};
     };
-    const afterDraft=draft&&missing.length>0&&passed&&missing.every(afterReady)?missing.map(check=>check.context):null;
+    const origins=missing.length&&passed?missing.map(origin):[],asleep=origins.length&&origins.every(Boolean)?origins:null;
+    const afterDraft=draft&&asleep?asleep.map(row=>row.context):null;
     const unstarted=successful?[]:await withoutMachine(state,head,root,actions);
-    return {head,source,required,observations,statuses:commits,actions,successful,missing,...(draftRuns&&{draftRuns,lastRun:Math.max(0,...draftRuns.map(run=>run.id),...actions.map(run=>run.id))}),...(afterDraft&&{afterDraft:[...new Set(afterDraft)]}),...(unstarted.length&&{unstarted}),generation:digest({source,required,observations,commits,actions})};
+    return {head,source,required,observations,statuses:commits,actions,successful,missing,...(draftRuns&&{draftRuns,lastRun:Math.max(0,...draftRuns.map(run=>run.id),...actions.map(run=>run.id))}),...(asleep&&{asleep}),...(afterDraft&&{afterDraft:[...new Set(afterDraft)]}),...(unstarted.length&&{unstarted}),generation:digest({source,required,observations,commits,actions})};
   }
   async function feedback(state,head){const reviews=new Map();const g=state.github,root=base(state);const sources=[];
     let bytes = 0;
@@ -999,7 +1001,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     }
     // GitHub starts the missing checks only after this. They have to pass before the next review can lead to a merge.
     const readyFirst=state.brief.actions.includes('merge')&&!!g.snapshot.checks?.afterDraft;
-    if(g.snapshot.head!==decision.head||state.pending.length||!g.snapshot.checks?.successful&&!readyFirst){waitFor(state,pendingRequirements(state)||'Fresh review of published head');state.accepted=null;state.next='review';save(state);return false;}
+    if(g.snapshot.head!==decision.head||state.pending.length||!g.snapshot.checks?.successful&&!readyFirst){if(g.snapshot.head===decision.head&&askForCheck(state))return false;waitFor(state,pendingRequirements(state)||'Fresh review of published head');state.accepted=null;state.next='review';save(state);return false;}
     if(before!==g.fingerprint){state.accepted=null;state.next='review';save(state);return false;}
     if(g.draftsUnavailable && normalizeBody(g.snapshot.body).startsWith(workNotice+'\n\n') &&
         g.writes.some(w=>w.kind==='draft-pr' && w.payload.ordinary && w.outcome==='confirmed')){
@@ -1039,6 +1041,25 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       }
     }
     return finish(state,{role});
+  }
+  // Some checks never start by themselves. CX would wait for them for ever, so the owner hears what to do on GitHub.
+  function askForCheck(state) {
+    const g=state.github,{draft,head,checks}=g.snapshot||{},{ready}=g;
+    if(!checks?.asleep || state.pending.length || g.intent || g.merge || (draft?state.brief.actions.includes('merge'):!ready)) return false;
+    const over=!draft && now()-Date.parse(ready.at)>=ASK_AFTER;
+    const kinds=checks.asleep.map(({run})=>draft?'draft':run>ready.seen?'again':run?over&&'skipped':(over||ready.head!==head)&&'late');
+    if(!kinds.every(Boolean)) return false;  // It can still come.
+    const rows=checks.asleep.filter((row,i)=>kinds[i]===kinds[0]),list=key=>[...new Set(rows.map(row=>row[key]))].join(', '),files=list('file'),pr='pull request #'+g.pr;
+    state.accepted=g.review=null;
+    delete g.mergeRequest;
+    state.status='blocked';state.next='review';
+    state.error='GitHub does not run the required check '+list('context')+'. '+{  // The queue knows these words.
+      draft:'It does not start while '+pr+' is a draft, and CX does not mark it ready, because this issue stops before the merge. Mark it ready on GitHub and then answer here, or cancel this issue if the draft is enough.',
+      again:'It was skipped again, although '+pr+' is no draft any more. A condition (if:) in '+files+' keeps it from running. Change the condition, or do not require this check on GitHub, or merge the pull request yourself. Then answer here.',
+      skipped:'It was skipped while '+pr+' was a draft, and nothing has started it since. Close the pull request on GitHub and open it again. Then answer here. With ready_for_review in the types of '+files+', GitHub starts it by itself.',
+      late:'In '+files+', it starts only when a draft is marked ready, and not for a new commit. Convert '+pr+' to a draft on GitHub and mark it ready again. Then answer here. With synchronize in the types of this file, GitHub starts it by itself.'
+    }[kinds[0]];
+    save(state);return true;
   }
   // Files of workflows that start when a draft is marked ready, and whose run has not appeared yet.
   async function lateWorkflows(state) {
@@ -1238,6 +1259,6 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const issue=await api('GET',base(state)+'/issues/'+g.issue);if(issue.state==='closed')return;
     await write(state,'close-issue',{issue:g.issue,head:review.head},()=>api('PATCH',base(state)+'/issues/'+g.issue,{state:'closed'}));
   }
-  return {initialize,switchedOff,feedback,resumeClosure,finishMerged,confirmCompletion,settledOutside,closedAlready,neverArrived,runAgain,lookForMachines,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
+  return {initialize,switchedOff,feedback,resumeClosure,finishMerged,askForCheck,confirmCompletion,settledOutside,closedAlready,neverArrived,runAgain,lookForMachines,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
 }
 module.exports={failedChecks,publicReason,ghReason,retryTime,NO_LOGIN,hasLogin,anonymous,anonymousError,closesIssue,unconfirmedMerge,incomplete,closesOthers,maintainerComment,feedbackText,feedbackLocation,matchesCheck,githubTransport,closureReview,waitFor,pendingRequirements,closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError,temporary};

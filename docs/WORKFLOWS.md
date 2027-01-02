@@ -655,6 +655,8 @@ goes on from there:
 
 - **`was closed on GitHub without a merge`** Open the pull request again, or cancel the issue.
 - **`has a merge queue`** or **`closes another issue`** Merge the pull request on GitHub.
+- **`GitHub does not run the required check`** The question says why and what to do, for
+  example mark the draft ready, or close the pull request and open it again.
 
 **Is the issue complete?** CX closes an issue after the merge, so the last review has to confirm
 that every requirement is met. If it does not, CX asks before it merges anything, and issues

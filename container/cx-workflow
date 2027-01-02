@@ -3523,6 +3523,7 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
           if(state.waitReason!==reason){waitFor(state,reason);save(state);}
         }
         if(state.github.review&&!state.pending.length&&state.status==='waiting'&&!terminal.has(state.status))await backend.finish(state,{role:'coordinator'});
+        if(state.status==='waiting')backend.askForCheck?.(state);
       }
       if(stop.signal.aborted || terminal.has(state.status) || pauseIfExpired())break;
       if (backend?.settledOutside(state)) {
