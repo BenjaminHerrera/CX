@@ -219,7 +219,27 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     fs.writeFileSync(write(day,ids[6])+'.zst','Not a Zstandard frame');
     fs.symlinkSync(write(archive,ids[7])+'.zst',path.join(store,'link'));fs.renameSync(path.join(store,'link'),write(archive,ids[7])+'.zst');
     write(day,ids[8],{base_instructions:{text:'x'.repeat(5000000)}});       // Larger than any real header
-    assert.deepEqual(await compressedStarts(store),{[ids[0]]:'/work/0',[ids[1]]:'/work/1'});
+    const expected={[ids[0]]:'/work/0',[ids[1]]:'/work/1'};
+    assert.deepEqual(await compressedStarts(store),expected);
+    // What was read once is not opened again, as long as its size and time are the same.
+    const opened=[],real=fs.createReadStream;
+    fs.createReadStream=(file,...rest)=>{opened.push(path.basename(file));return real(file,...rest);};
+    try {
+      assert.deepEqual(await compressedStarts(store),expected);assert.deepEqual(opened,[]);
+      const other=write(day,ids[0],{cwd:'/work/new'})+'.zst';
+      assert.deepEqual(await compressedStarts(store),{...expected,[ids[0]]:'/work/new'});assert.deepEqual(opened,[path.basename(other)]);
+      fs.rmSync(other);opened.length=0;
+      assert.deepEqual(await compressedStarts(store),{[ids[1]]:'/work/1'});assert.deepEqual(opened,[]);
+      const cache=path.join(store,'cx-compressed-starts.json');
+      assert.equal(fs.statSync(cache).mode&0o777,0o600);assert.ok(!fs.readFileSync(cache,'utf8').includes(ids[0]));
+      // A damaged or foreign cache is read again and never followed.
+      const outside=path.join(root,'outside.json');fs.writeFileSync(outside,'keep');
+      for(const damage of [()=>fs.writeFileSync(cache,'null'),()=>fs.writeFileSync(cache,'{"x'),()=>{fs.rmSync(cache);fs.symlinkSync(outside,cache);}]) {
+        damage();assert.deepEqual(await compressedStarts(store),{[ids[1]]:'/work/1'});
+      }
+      assert.equal(fs.readFileSync(outside,'utf8'),'keep');assert.ok(fs.lstatSync(cache).isFile());
+      assert.deepEqual(fs.readdirSync(store).filter(name=>name.startsWith('.cx-')),[]);
+    } finally {fs.createReadStream=real;}
     assert.deepEqual(await compressedStarts(path.join(root,'nowhere')),{});
   });
   await test('repair skips corrupt or truncated rollouts and requires a verified full ID',async()=>{

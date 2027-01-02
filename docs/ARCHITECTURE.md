@@ -382,10 +382,14 @@ the bot. It reads the saved states through `cx workflows list` and acts only thr
 commands, with the policy that the owner saved. The bot takes `notice` and `decide` on its
 socket, posts each notice once and returns the ID of the message as the receipt.
 
-**Workflow cards.** The bot keeps one card per workflow and edits it in place. For each
-project it remembers which workflows had ended before its first look. Every other ended
-workflow gets its card and one message, also if it started and ended between two looks or
-while the bot was off.
+**Workflow cards.** The bot keeps one card per workflow and edits it in place. It makes a
+card for a workflow that it sees at work or that needs the owner. For each project it also
+saves the time of its last successful look. A workflow that has started after that time and
+is completed or failed gets its card and one message, although no look has seen it at work,
+for example because the bot was off. This ends three days after the last change of the
+workflow. Everything else that has ended without a card is old and stays silent: also if
+another store answers for the folder, and after a cleanup or a deletion, which change the
+time of the last change but not of the start. The bot saves each card before the next one.
 
 **Timers.** `/timer` stores a text and a time under the conversation ID in the bot's
 private state. A due timer enters the same queue as a message of the owner, so it has no
@@ -540,7 +544,8 @@ working directory within 50 lines, with a 4 MiB limit per file. For Codex,
 the session UUID precedes any optional rollout UUID suffix. The history helper
 reads the header of compressed rollouts with the same limit and reports where
 conversations without a terminal began. A conversation with two such files has
-no evidence. The directory counts
+no evidence. The helper remembers what it has read in `cx-compressed-starts.json` in the
+Codex history, by name, size and time of each file. The directory counts
 only for a conversation that started without a terminal, as workers do
 (`codex exec` with its agents, or `claude --print`), and only while the
 workflow runs or after its records are gone. A finished workflow has recorded

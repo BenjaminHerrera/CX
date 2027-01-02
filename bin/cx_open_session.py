@@ -57,8 +57,10 @@ def claude_display(home, item):
 def reported_work(value):
     """Background tasks as (ID, name, start), and the number of scheduled prompts, as the hooks last reported them."""
     value = value if isinstance(value, dict) else {}
-    tasks = [tuple(task) for task in value.get('background') or [] if isinstance(task, list) and len(task) == 3
-             and isinstance(task[0], str) and isinstance(task[1], str) and isinstance(task[2], (int, float))]
+    # The assistant can write this file, too. A start that cannot be true is left out.
+    tasks = [(key, name, since if isinstance(since, (int, float)) and 0 < since <= time.time() + 60 else None)
+             for key, name, since in (task for task in value.get('background') or [] if isinstance(task, list) and len(task) == 3)
+             if isinstance(key, str) and isinstance(name, str)]
     return tasks, value['scheduled'] if isinstance(value.get('scheduled'), int) else 0
 
 
