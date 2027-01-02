@@ -2277,6 +2277,7 @@ class ClaudeTerminal:
     def __init__(self, home, root, identity):
         self.menu = SimpleNamespace(data_home=home, opened=False)
         self.help = SimpleNamespace(opened=False)
+        self.renewal = SimpleNamespace(heard=0, typed=None)
         self.local = (42, SimpleNamespace(pid=os.getpid()))
         self.phone = self.escape = self.dialog = False
         self.terminal = SimpleNamespace(input=b'', pasting=False, display=self)
@@ -2540,6 +2541,28 @@ class Handover(Case):
                     self.assertEqual((term.draft, term.stashed), (draft, ''))
                     term.hook('Stop')
                     await self.quiet(self.bot, self.channel)
+
+    async def test_open_claude_waits_until_typed_text_is_drawn(self):
+        await self.shared_claude()
+        term = self.term
+        await self.send('message')
+
+        def started(typed, drawn):  # Seconds since the last text and since the last change of the screen
+            term.renewal.typed, term.renewal.heard = time.time() - typed, time.time() - drawn
+            term.tick()
+            return bool(term.writes)
+        for typed, drawn in ((2, 60), (2, .1), (9, .5)):  # Nothing is drawn yet, or just a part.
+            self.assertFalse(started(typed, drawn))
+        term.draft = 'a long text'
+        self.assertTrue(started(3, 1.5))
+        for _ in range(3):
+            term.tick()
+        self.assertEqual((term.prompts, term.draft), (['message'], 'a long text'))
+        term.hook('Stop')
+        await self.quiet(self.bot, self.channel)
+        term.writes.clear()
+        await self.send('again')
+        self.assertTrue(started(11, 60))  # Text that changes nothing does not hold it up for ever.
 
     async def test_open_claude_never_submits_mixed_text(self):
         await self.shared_claude()

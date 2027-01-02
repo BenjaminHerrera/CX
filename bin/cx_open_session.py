@@ -612,7 +612,7 @@ class OpenClaude(Joined, ClaudeDriver):
         client, self.known_settings = str(uuid.uuid4()), None
         self._write(self.path, client=client, picker=target, levels=self.levels, text='', images=[])
         try:
-            deadline = time.monotonic() + terminal.DELIVERY_TIMEOUT + 3
+            deadline = time.monotonic() + terminal.SETTLE + terminal.DELIVERY_TIMEOUT + 3  # It can first wait for typed text.
             while self.alive and time.monotonic() < deadline:
                 await asyncio.sleep(.1)
                 state = plugin.read_state(self.root)

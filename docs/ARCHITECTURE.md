@@ -466,7 +466,9 @@ connection. A new question waits 0.4 seconds, so that the words that explain it
 come first. When the bot joins in the middle of a turn, it adds what the channel
 misses of this turn.
 
-Only the host can write a delivery request. The PTY supervisor checks the
+Only the host can write a delivery request. The PTY supervisor waits for a
+second without a key. Text that was typed in the last ten seconds must also be on
+the screen, without a change for a second. The supervisor checks the
 display generation and composer, claims the request once and holds keyboard
 input through draft stashing, bracketed pastes and Enter. It rechecks the
 display between stages. If a redraw, state read or lock is late, the supervisor

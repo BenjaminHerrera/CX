@@ -12,6 +12,7 @@ from cx_handoff import CLAUDE_VERSION, Handoff, claude_model
 
 DELIVERY_TIMEOUT = 10
 QUIET = 1  # Typing may reach the screen late. Start only after a pause.
+SETTLE = 10  # A slow terminal draws later, and long text in parts. Wait this long at most until it has drawn what was typed.
 # The upper rule can count hidden rows and show the name of the session.
 RULE = re.compile('(?=.{12})(?:─── ([↑↓]) (\\d+) more )?─{3,}(?: .+ ─+)?')
 GREY = 'brightblack', 'idx:240', '5f5f5f'  # Suggestions in the light themes
@@ -296,9 +297,15 @@ class Delivery:
         self.due = time.monotonic() + QUIET
         return False
 
+    @staticmethod
+    def settled(renewal):
+        """Whether the screen has changed since the last typed text and is quiet again. Some text changes nothing."""
+        now = time.time()
+        return renewal.typed is None or not 0 <= now - renewal.typed < SETTLE or renewal.typed < renewal.heard <= now - QUIET
+
     def poll(self, bridge):
         now = time.monotonic()
-        if not self.owner and (now < self.due or not bridge.menu or not bridge.local or bridge.phone
+        if not self.owner and (now < self.due or not self.settled(bridge.renewal) or not bridge.menu or not bridge.local or bridge.phone
                                or bridge.terminal.pasting or bridge.terminal.input or bridge.escape):
             return
         try:
