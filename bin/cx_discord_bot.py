@@ -5120,7 +5120,7 @@ class Bot:
     async def tell_update(self):
         """Once after each update, and once after one that failed without anybody at the computer."""
         before, state, asked = self.store.state.get('version'), cx_update.settings(self.data_home), self.store.state.get('update_asked')
-        failed = state.get('failed') or {}
+        failed, request = state.get('failed') or {}, asked
         words, saved = None, dict(update_asked=None)
         if self.version and before != self.version:
             if before and self.store.state.get('update_told') != self.version:
@@ -5137,6 +5137,8 @@ class Bot:
                      + text.escape(text.plain(redact(str(failed.get('reason')), self.secrets), 400))
                      + ('\nTo try it again, send `/update`.' if failed.get('last') or failed.get('asked') else '\nIt tries again tomorrow.'))
             saved['update_failed'] = failed['at']
+            if asked and not (failed.get('asked') and failed['at'] >= asked['at']):  # Another update than the one that somebody waits for now
+                saved['update_asked'], asked = asked, None
         elif asked and time.time() - asked['at'] > UPDATE_STARTS and not await asyncio.to_thread(cx_update.busy):
             # It notes each failure, so somebody stopped it, or the computer restarted.
             words = f'⚠️ **The installation of CX {asked["version"]} was interrupted.** The old version stays in use. To try it again, send `/update`.'
@@ -5144,6 +5146,8 @@ class Bot:
             return
         if words and not await self.announce((asked or {}).get('channel'), words):
             return  # The next look tries it again.
+        if self.store.state.get('update_asked') is not request:  # Somebody asked while this was posted.
+            saved.pop('update_asked')
         self.store.state.update(saved)
         self.store.save()
 

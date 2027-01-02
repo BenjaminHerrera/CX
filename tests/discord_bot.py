@@ -1728,6 +1728,27 @@ class Menu(Case):
             await bot.tell_update()
             self.assertEqual((texts().count('could not be installed'), texts().count('To try it again, send `/update`'), state()), (1, 1, None))
 
+            # An automatic update failed just before. That belongs to the workflows, and the one that runs is still told here.
+            await send('install:3.0.1')
+            update.change(self.data, failed=dict(version='3.0.1', reason='No connection', at=time.time()))
+            await bot.tell_update()
+            self.assertEqual((texts().count('No connection'), texts(bot.store.state['board']).count('No connection')), (0, 1))
+            self.assertEqual(state()['version'], '3.0.1')
+            update.change(self.data, failed=dict(version='3.0.1', reason='No memory left', at=time.time(), asked=True))
+            await bot.tell_update()
+            await bot.tell_update()
+            self.assertEqual((texts().count('No memory left'), texts(bot.store.state['board']).count('No memory left'), state()), (1, 0, None))
+
+            # Somebody asks at the moment when an automatic failure is posted.
+            update.change(self.data, failed=dict(version='3.0.1', reason='No space at all', at=time.time()))
+
+            async def announce(*values, post=bot.announce):
+                await send('install:3.0.1')
+                return await post(*values)
+            with mock.patch.object(bot, 'announce', announce):
+                await bot.tell_update()
+            self.assertEqual((texts().count('No space at all'), state()['channel']), (0, menu))
+
             # The computer restarted in the middle.
             await send('install:3.0.1')
             await bot.tell_update()
