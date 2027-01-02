@@ -4,7 +4,7 @@
 
 <a id="2121"></a>
 
-## 🔄 2.12.1 — 2027-01-01
+## 🔄 2.12.1 — 2027-01-02
 
 A bug fix release. It solves all open issues, and everything that was still open in the list of small points ([#60](https://github.com/BenjaminHerrera/CX/issues/60)).
 
