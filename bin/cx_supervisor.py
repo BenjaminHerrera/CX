@@ -1249,7 +1249,7 @@ class Queue:
             if incident.get('asked') != command:
                 incident['asked'] = command
                 self.notify(incident, f'{name} was interrupted.{reason} This is the second time in a row, and the same words would be refused again. CX does not reword them to get around that. '
-                            f'Change the issue or its brief, or ask the provider for access. To try it once more, run: {command}' if row.get('refused') else f'{name} was interrupted.{reason} {way_on(command, "To continue, inspect it and run")}')
+                            f'Change the issue or its brief, or ask the provider for access. To try it once more, run: {command}' if row.get('refused') and not ends_deleted(command) else f'{name} was interrupted.{reason} {way_on(command, "To continue, inspect it and run")}')
             return
         if incident.get('due'):  # It was just accepted. See follow_up().
             if incident.get('mark') == row['progress']:

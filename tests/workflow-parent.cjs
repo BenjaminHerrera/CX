@@ -273,6 +273,27 @@ assert.equal(parent.projection(f.state.id).delivery,'received');
   assert.deepEqual(told(),['Which colour?','Which size?','Which size?']);
   parent.observe({...structuredClone(f.state),error:'Which shape?'});assert.equal(told().at(-1),'Which shape?');
  }finally{await f.close();}});
+ await test('an older state reports nothing twice after the service has changed the workflow itself',async()=>{
+  const {startService}=require('../container/cx-workflow-service.cjs'),{EventEmitter}=require('node:events'),f=await fixture();
+  const dir=path.dirname(f.file),stop=service=>new Promise(resolve=>service.server.close(resolve)),told=()=>parent.ledger(f.state.id).pending.map(row=>row.status+' '+row.summary);
+  const child=Object.assign(new EventEmitter(),{pid:4242,exitCode:null,signalCode:null}),open=()=>startService({root:f.state.id,id:f.state.id,instance:'a'.repeat(32),
+   spawnChild(){const state=f.read();state.consumer=child.pid;runtime.save(state);fs.writeFileSync(path.join(dir,'consumer.lock'),String(child.pid),{mode:0o600});return child;}});
+  const cwd=process.cwd();let service;
+  try{
+   process.chdir(path.dirname(dir));  // The whole path can be too long for a socket.
+   // Its consumer dies, and a receiver still holds the state from before.
+   Object.assign(f.state,{status:'ready',error:null});runtime.save(f.state);service=open();await service.ready;
+   let old=f.read();child.exitCode=137;child.emit('exit',137,null);await until(()=>f.read().status==='needs-recovery','recorded exit');await until(()=>told().length,'notice');
+   const exit=told();assert.equal(exit.length,1);
+   for(const state of [old,f.read()])parent.observe(state);
+   assert.deepEqual(told(),exit);await stop(service);service=null;
+   // The same after a restart of its container.
+   const state=f.read();Object.assign(state,{status:'waiting',error:null});runtime.save(state);old=f.read();
+   service=open();await service.ready;const restart=told();assert.equal(restart.length,2);
+   for(const state of [old,f.read()])parent.observe(state);
+   assert.deepEqual(told(),restart);
+  }finally{if(service)await stop(service);process.chdir(cwd);await f.close();}
+ });
  await test('a notice from before a revision says so within its bound and only once',async()=>{const f=await fixture();try{
   const dir=path.dirname(f.file),file=path.join(dir,'parent-notices.json');
   f.state.status='blocked';f.state.decisions='x'.repeat(400);f.save();parent.observe(f.state);

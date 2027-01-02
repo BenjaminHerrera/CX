@@ -687,7 +687,7 @@ begins. If CX cannot take the brief after all, the issue stops with a question.
 - **If an issue already has a commit,** the coordinator first decides whether its content has to
   change. If so, a worker starts at once, without another review of the old commit. Otherwise
   the commit gets its checks and a fresh review. A worker also starts at once if you only raised
-  a limit and the last review left findings open. CX reviews every result of a worker before
+  a limit after a review that left findings open. CX reviews every result of a worker before
   the merge.
 - **A single workflow** needs its running container. After a reboot, recover it
   first. `--resume` continues the workflow.
@@ -1371,7 +1371,9 @@ workflow again. The workflow stays idle until the recovery is done. A pause and
 a final state survive any number of restarts.
 
 If the container was deleted, `cx workflows` cannot continue the workflow. `cx workflows status ID`
-then names the command that ends it. Check what happened on GitHub first.
+then names the command that ends it. Check what happened on GitHub first. Only `status` asks Docker
+about every workflow. `cx workflows list` and Sessions name the command if the workflow was
+interrupted or needs recovery. In every other state, they still show the last saved state.
 
 - `cx workflows recover ID --reconciled --container-gone` cancels a workflow in `waiting` or
   `needs-recovery` and keeps its files. CX refuses it if a live or unverified consumer, a recovery

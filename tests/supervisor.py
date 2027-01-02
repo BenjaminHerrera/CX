@@ -1231,6 +1231,14 @@ class NoSilenceAndNoNoise(Case):
                 self.assertIn(command, told)
                 self.assertIn('was deleted, so it cannot continue', told)
                 self.assertNotIn('To continue', told)
+        # Also after a second refusal of the provider: nothing can try it once more.
+        world = self.begin(1, kind='workflows')
+        world.interrupt(1, 'The provider has ended the worker with an error: flagged.', refusals=dict(dispatcher=2), active=None)
+        with mock.patch('cx_workflows.missing_service', return_value=True):
+            self.look(1, 3)
+        told, = self.texts()
+        self.assertIn('was deleted, so it cannot continue', told)
+        self.assertNotIn('To try it once more', told)
 
     def test_docker_does_not_answer(self):
         world = self.begin(1, kind='workflows')

@@ -196,7 +196,8 @@ function observe(state){
     }
     // The receiver can still hold an older state, from before a revision or an earlier
     // save. It must not reset the signature, or the same outcome would be reported twice.
-    if((state.revision||1)<(value.revision||0)||(state.saves||0)<(value.saves||0))return {notice:value.latest||null,error:value.error};
+    // A state without a number is never old, because a lost notice is worse than a second one.
+    if((state.revision||1)<(value.revision||0)||state.saves<value.saves)return {notice:value.latest||null,error:value.error};
     if(registered&&value.pending.some(row=>row.delivery==='ui-only')){
       for(const row of value.pending)if(row.delivery==='ui-only')row.delivery='pending';
       if(value.latest?.delivery==='ui-only')value.latest.delivery='pending';
