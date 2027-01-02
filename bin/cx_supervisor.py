@@ -241,7 +241,8 @@ class Store:
         for file in self.root.glob('*.json'):
             if UUID.fullmatch(file.stem):
                 try:
-                    found[file.stem] = self.read(file.name)
+                    value = self.read(file.name)
+                    found[file.stem] = value if isinstance(value, dict) else None
                 except (OSError, ValueError):
                     found[file.stem] = None  # One damaged record must not stop the others.
         return found
