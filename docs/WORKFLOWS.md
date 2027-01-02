@@ -153,8 +153,9 @@ GitHub enforces restrictions. CX applies its checks to its own merges.
 - **A workflow that is switched off in the Actions tab** holds nothing up. The
   plan names it. If GitHub requires one of its checks, CX still waits for it.
   Then switch the workflow on, or remove the rule.
-- **A job can start so late that CX has merged already.** CX then waits for it before
-  it closes the issue. If it fails, CX tells you what to do. See [Questions and Stops](WORKFLOWS-REFERENCE.md#questions-and-stops).
+- **A job can start so late that CX has merged already.** A last review then decides
+  whether the issue is complete, and sees what the job did. If a required check has
+  failed on the merged commit, CX asks you before it closes the issue.
 - **Allow merge commits.** CX uses no other merge method for issues.
 - **Required approvals** have to come from another person. CX waits for them.
 - **Merge queues are not supported.** CX stops before merging. Use `--no-merge`
@@ -655,9 +656,8 @@ goes on from there:
 
 - **`was closed on GitHub without a merge`** Open the pull request again, or cancel the issue.
 - **`has a merge queue`** or **`closes another issue`** Merge the pull request on GitHub.
-- **`these checks did not pass afterwards`** The pull request is merged already. Start the
-  checks again if they failed only by chance. If the change needs a correction, open a new
-  issue for it. Then answer whether CX should close this issue.
+- **`GitHub does not run the required check`** The question says why and what to do, for
+  example mark the draft ready, or close the pull request and open it again.
 
 **Is the issue complete?** CX closes an issue after the merge, so the last review has to confirm
 that every requirement is met. If it does not, CX asks before it merges anything, and issues

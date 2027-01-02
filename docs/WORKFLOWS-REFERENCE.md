@@ -368,8 +368,9 @@ Existing workflows keep their saved limits and usage when CX is upgraded.
 | A local check cannot start, or did not finish twice in a row | Correct it, leave it out, or raise `limits.checkSeconds` |
 | It is not confirmed that the issue is complete | Say what is missing, or that it is complete as it is |
 | Somebody closed the pull request on GitHub | Open it again, or cancel the issue |
-| A check failed after the merge | Start it again on GitHub, and resume the workflow or its batch when it has passed. Or say that CX should close the issue as it is. Without the issue preset, close it yourself |
-| `Merge confirmed; new evidence needs review` | Only without the issue preset. The PR is merged, but the issue is still open. Run `cx workflows resume ID` on your computer, `cx-workflow resume ID` inside CX, or resume the batch. If a new comment is the reason, close the issue yourself |
+| GitHub does not run a required check, for example on a draft | Do what the question says on GitHub, then answer |
+| A required check failed on the merged commit | Say whether CX should close the issue as it is. If the change needs a correction, open a new issue for it |
+| `Merge confirmed; new evidence needs review` | Only without the issue preset or with `--stop-at merge`. The PR is merged, and the message says what has changed. If these are only checks, wait until they have passed. Then run `cx workflows resume ID` on your computer, `cx-workflow resume ID` inside CX, or resume the batch. Otherwise look at it, close the issue yourself and cancel the workflow |
 
 ### Sensitive Paths
 
@@ -747,17 +748,22 @@ checks. A failed job goes back to the implementer for correction.
 whole, and which start for `ready_for_review` (`draftWorkflows` in the plan). If only
 checks from these are missing, CX marks the draft ready after the last review. They have
 to pass before another last review leads to the merge. CX also gives other jobs
-that start for `ready_for_review` two minutes to appear. A file that CX cannot read is
-not in the plan, and then a skipped run blocks the merge.
+that start for `ready_for_review` two minutes to appear, also if you have marked the draft
+ready yourself. A file that CX cannot read is not in the plan, and then a skipped run blocks the merge.
+
+If such a required check does not start, CX asks you what to do. It asks at once if GitHub
+skips the check again, if it does not start for a new commit, or if CX may not mark the
+draft ready (`--no-merge`). Otherwise it waits ten minutes first.
 
 **Workflows that are switched off.** If a discovered job has no run, CX asks GitHub
 whether its workflow is switched off, and then no longer waits for it. The journal
 has one `workflow-switched-off` entry for each file. Checks that GitHub or your
 `requiredChecks` name stay required.
 
-**After the merge.** If a job started or ended only then, the issue stays open until all
-checks have passed. Nobody has to review them again. After a failure, CX stops and names
-the runs.
+**Checks that change during the merge.** With the issue preset, a last review gets them
+and decides whether the issue is complete. Without it, or with `--stop-at merge`, the
+workflow stops. `resume` finishes it if nothing but checks has changed and all of them
+have passed, by the list from the review before the merge. Runs that GitHub skipped do not matter.
 
 CX stops on unreadable branch rules unless GitHub explicitly says the plan
 or repository visibility prevents their use. The issue plan identifies those

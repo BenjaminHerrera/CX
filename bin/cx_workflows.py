@@ -933,7 +933,8 @@ NEEDS_BRIEF = re.compile('Approve sensitive paths |Correction round limit reache
 
 
 # The owner has to do something on GitHub first. An answer then lets the workflow go on, but no assistant can give it.
-OWNER_ACTS = re.compile('was closed on GitHub without a merge|was merged on GitHub without the last work of CX|closes another issue on GitHub|has a merge queue, which CX does not use')
+OWNER_ACTS = re.compile('was closed on GitHub without a merge|was merged on GitHub without the last work of CX|closes another issue on GitHub|has a merge queue, which CX does not use|'
+                        'GitHub does not run the required check')
 
 
 def open_question(state):

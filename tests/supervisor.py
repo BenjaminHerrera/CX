@@ -1569,6 +1569,9 @@ class Alone(Case):
         self.assertEqual((asked, world.log, len(self.texts('#1 asks: Pull request'))), ([], [], 1))
         question = self.report()['issues'][0]['question']
         self.assertEqual(question['answeredBy'], 'owner')
+        world.ask(1, 'GitHub does not run the required check ci. It was skipped again. Change the condition. Then answer here.')
+        self.look(1, 3)
+        self.assertEqual((asked, world.log, self.report()['issues'][0]['question']['answeredBy']), ([], [], 'owner'))
         # The question after a merge can be decided by an assistant, although other steps cannot be answered then.
         world.set(2, 'blocked', 'blocked', questions=1, question=dict(number=1, text='Pull request #8 is merged, but it is not confirmed that issue #2 is complete.'),
                   github=dict(merge=dict(commit='c' * 40), completion=dict(asked=True)))

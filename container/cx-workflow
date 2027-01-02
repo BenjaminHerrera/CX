@@ -7,7 +7,7 @@ const {spawn, spawnSync} = require('node:child_process');
 const {randomUUID, createHash} = require('node:crypto');
 const {createInterface} = require('node:readline');
 process.umask(0o077);
-const {closesIssue,closesOthers,unconfirmedMerge,incomplete,matchesCheck,githubTransport,closureReview,waitFor,pendingRequirements,validateGitHub,createBackend,feedbackText,GitHubError,NoCommitsError,temporary}=require('./cx-workflow-github.cjs');
+const {failedChecks,closesIssue,closesOthers,unconfirmedMerge,incomplete,matchesCheck,githubTransport,closureReview,waitFor,pendingRequirements,validateGitHub,createBackend,feedbackText,GitHubError,NoCommitsError,temporary}=require('./cx-workflow-github.cjs');
 const workflowSessions=require('./cx-workflow-sessions.cjs');
 const parentDelivery=require('./cx-workflow-parent.cjs');
 const nativeSpawn=require('./cx-workflow-native-spawn.cjs');
@@ -2753,7 +2753,6 @@ async function onlyHere(state, signal, executeGit = execute) {
 async function reviewCompletion(state, backend, signal, turn = ask, executeGit = execute) {
   currentInstructions(state);
   if (await backend.closedAlready(state)) return;
-  if (state.github.lateChecks && await backend.awaitLateChecks(state)) return;
   const missing = await onlyHere(state, signal, executeGit);  // Also files that nobody has committed
   if (missing.length) {
     const {pr, issue} = state.github;
@@ -2774,12 +2773,15 @@ async function reviewCompletion(state, backend, signal, turn = ask, executeGit =
     earlierReview:state.decisions, checks:checkSummary(state.checks || []), ci:g.snapshot?.checks, issue, brief:state.brief, ledger:findingsFor(p), diff:'git diff ' + base + ' ' + head},signal);
   if (decision.head !== head || git(state.worktree,['rev-parse','HEAD']) !== head) throw Error('Head changed during review');
   state.decisions = redact(decision.summary);
-  if (decision.action === 'approve' && decision.completeIssue === true) await backend.confirmCompletion(state,decision);
+  // If a required check has failed on the merged commit, no assistant closes the issue before the owner has answered.
+  const failed = failedChecks(g.snapshot?.checks), told = g.completion?.failedAt < state.revision;
+  if (decision.action === 'approve' && decision.completeIssue === true && (!failed.length || told)) await backend.confirmCompletion(state,decision);
   else {
-    g.completion = {...g.completion, asked:true};
+    const named = failed.length && !told ? 'Required checks have failed on the merged commit: ' + failed.join(', ') + '. ' : '';
+    g.completion = {...g.completion, asked:true, ...(named && {failedAt:state.revision})};
     state.status = 'blocked';
-    state.onlyOwner = decision.onlyOwner === true;
-    state.error = incomplete(state,state.decisions);
+    state.onlyOwner = decision.onlyOwner === true || !!named;
+    state.error = incomplete(state,named + state.decisions);
   }
   journal(state,'action-complete',{id:state.active.id, head, status:state.status});
   await addStates(state,signal);
@@ -3452,7 +3454,7 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
       }});backend.initialize(state);}
     if (resumeClosure) {
       await backend.resumeClosure(state);
-      if (!['ready','waiting'].includes(state.status)) return state;
+      if (state.status !== 'ready') return state;
     }
     while (state.preset && !state.preset.posted && !stop.signal.aborted) {
       try { await prepareIssue(state, backend, stop.signal); }
@@ -3548,7 +3550,6 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
         if (retryMerge) mergePollDelay = Math.min(120000,mergePollDelay*2);
         githubDirty=false;
         if(state.github.intent?.kind==='merge'&&state.github.intent.request)await backend.finish(state,{role:'coordinator'});
-        else if(state.status==='waiting'&&state.github.lateChecks)await backend.finishMerged(state);  // Merged. Only checks are left.
         else await backend.reconcile(state);
         if (continued) {
           console.error('Continued idle issue #'+state.brief.github.issue+' ('+id+') after GitHub refresh');
@@ -3566,6 +3567,7 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
           if(state.waitReason!==reason){waitFor(state,reason);save(state);}
         }
         if(state.github.review&&!state.pending.length&&state.status==='waiting'&&!terminal.has(state.status))await backend.finish(state,{role:'coordinator'});
+        if(state.status==='waiting')backend.askForCheck?.(state);
       }
       if(stop.signal.aborted || terminal.has(state.status) || pauseIfExpired())break;
       if (backend?.settledOutside(state)) {
@@ -3586,7 +3588,7 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
       // arrives. Check the durable end event before treating exit as failure.
       if (watchFailure && backend && !state.github.watchEnd) drain();
       checkWatcher();
-      if(state.status==='waiting' && (!state.pending.length || state.github?.lateChecks)) {
+      if(state.status==='waiting' && !state.pending.length) {
         checkWait(state);
         if(!backend&&!watcher) {state.status='waiting-for-user';break;}
         await new Promise(resolve=>{wake=resolve;const timer=setTimeout(()=>{wake=undefined;resolve();},500);timer.unref();});continue;

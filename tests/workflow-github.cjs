@@ -1212,7 +1212,7 @@ jobs:
 const workflowRun=(id,file,jobs,event='pull_request')=>{
  const ends=Object.values(jobs),open=ends.includes(null);
  return {id,workflow_id:file.length,path:file,event,status:open?'in_progress':'completed',
-  conclusion:open?null:ends.every(end=>end==='skipped')?'skipped':ends.includes('failure')?'failure':'success',
+  conclusion:open?null:ends.every(end=>end==='skipped')?'skipped':['failure','cancelled'].find(end=>ends.includes(end))||'success',
   jobs:Object.entries(jobs).map(([name,conclusion],n)=>({id:id*10+n,name,status:conclusion?'completed':'in_progress',conclusion}))};
 };
 const ciFile='.github/workflows/ci.yml',lintFile='.github/workflows/lint.yml';
@@ -1254,7 +1254,7 @@ jobs:
  assert.deepEqual(failedRequired({},checks),{failures:[],novel:false},'No worker can correct a skipped job');
  assert.equal(await f.approve(),false);
  assert.deepEqual([f.world.draft,f.world.merged,f.state.github.review],[false,false,null]);
- assert.match(f.state.waitReason,/^check ci \(GitHub skipped it\. If it does not start by itself, close pull request #7 on GitHub and open it again\)/);
+ assert.equal(f.state.waitReason,'Checks that start now that the PR is ready: ci, test (22)');
  // Nothing has started yet. Ready alone is no result.
  checks=await read(f);
  assert.deepEqual([checks.successful,checks.afterDraft,checks.missing.length>0],[false,undefined,true]);
@@ -1295,11 +1295,101 @@ jobs:
   assert.equal((await read(g)).afterDraft,undefined);
   assert.equal(await g.approve(),false);assert(g.world.draft&&!g.world.merged);
  }
- // Without the permission to merge, CX does not mark it ready, and says what to do.
+ // Without the permission to merge, CX does not mark it ready. It asks at once, so a queue goes on with the next issue.
  const g=make([skipped()]);g.state.brief.actions=['push','draft-pr'];await read(g);
  assert.equal(await g.approve(),false);
- assert(g.world.draft);assert.equal(g.state.status,'waiting');
- assert.match(g.state.waitReason,/^GitHub starts check ci, check test \(22\) only when .* Mark pull request #7 ready on GitHub$/);
+ assert(g.world.draft);assert.equal(g.state.status,'blocked');
+ assert.match(g.state.error,/^GitHub does not run the required check ci, test \(22\)\. .* while pull request #7 is a draft.*Mark it ready on GitHub and then answer here/);
+ g.world.draft=false;g.world.runs.push(workflowRun(60,ciFile,{ci:'success','test (22)':'success'}));
+ await read(g);assert(await g.approve());assert.deepEqual([g.state.status,g.world.merged],['completed',false]);
+});
+await test('a required check that never starts by itself leads to a question',async()=>{
+ const {draftWorkflows}=require('../container/cx-workflow-issue.cjs');
+ let time=Date.parse('2026-01-01T00:00:00Z');
+ const make=async(types,more='',runs=[])=>{
+  const f=fixture({options:{now:()=>time}});
+  f.state.preset={plan:{draftWorkflows:draftWorkflows([[ciFile,'on:\n  pull_request:\n    types: ['+types+']\njobs:\n  ci:\n    runs-on: x\n'+more]],'main')}};
+  f.state.brief.github.requiredChecks=['ci'];
+  Object.assign(f.world,{draft:true,requiredApp:15368,runs:[workflowRun(40,lintFile,{lint:'success'}),...runs]});
+  await f.backend.reconcile(f.state);f.consume();
+  assert.equal(await f.approve(),false);assert.deepEqual([f.world.draft,f.state.status],[false,'waiting']);
+  return Object.assign(f,{async look(){await f.backend.reconcile(f.state);f.consume();await f.approve();assert(!f.world.merged);return f.state.status==='blocked'?f.state.error:null;}});
+ };
+ const condition='    if: github.actor != 0\n',all='opened, synchronize, ready_for_review';
+ // The condition has nothing to do with the draft.
+ const again=await make(all,condition,[workflowRun(50,ciFile,{ci:'skipped'})]);
+ assert.equal(await again.look(),null,'The run for the ready pull request can still come');
+ again.world.runs.push(workflowRun(60,ciFile,{ci:'skipped'}));
+ assert.match(await again.look(),/^GitHub does not run the required check ci\. It was skipped again, although pull request #7 is no draft any more\. A condition \(if:\) in \.github\/workflows\/ci\.yml.*Change the condition/);
+ again.world.runs.push(workflowRun(70,ciFile,{ci:'success'}));await again.backend.reconcile(again.state);again.consume();
+ assert(await again.approve());assert(again.world.merged);
+ // Its workflow does not listen when the draft is marked ready.
+ const quiet=await make('opened, synchronize',condition,[workflowRun(50,ciFile,{ci:'skipped'})]);
+ time+=599000;assert.equal(await quiet.look(),null);time+=1000;
+ assert.match(await quiet.look(),/nothing has started it since\. Close the pull request on GitHub and open it again\. .*ready_for_review/);
+ // It started once, and there is a new commit.
+ for(const types of ['ready_for_review','opened, reopened, ready_for_review']){
+  const f=await make(types);
+  assert.equal(await f.look(),null);
+  f.world.runs.push(workflowRun(60,ciFile,{ci:'failure'}));assert.equal(await f.look(),null,'A worker looks at a failure');
+  Object.assign(f.world,{remote:c,local:c,runs:[workflowRun(70,lintFile,{lint:null})]});f.state.github.expectedRemote=c;
+  assert.equal(await f.look(),null,'Another check still runs');
+  f.world.runs=[workflowRun(70,lintFile,{lint:'success'})];
+  assert.match(await f.look(),/starts only when a draft is marked ready, and not for a new commit\. Convert pull request #7 to a draft on GitHub and mark it ready again\. .*synchronize/);
+  // The owner converts it. CX marks it ready then, and the check starts.
+  f.world.draft=true;await f.look();assert.equal(f.world.draft,false);
+  assert.equal(await f.look(),null);
+  f.world.runs.push(workflowRun(80,ciFile,{ci:'success'}));await f.backend.reconcile(f.state);f.consume();
+  assert(await f.approve());assert(f.world.merged);
+ }
+ // The run never comes for the same commit.
+ const lost=await make('ready_for_review');time+=600000;assert.match(await lost.look(),/Convert pull request #7 to a draft/);
+ // A check from somewhere else can still come, whatever the time.
+ for(const name of ['external','ci']){
+  const f=await make(all,condition,[workflowRun(50,ciFile,{ci:'skipped'})]);time+=900000;
+  f.state.brief.github.requiredChecks=['ci',name];if(name==='ci')f.world.statuses=[{context:'ci',state:'pending',id:9}];
+  assert.equal(await f.look(),null,name);assert.equal(f.state.status,'waiting');
+ }
+});
+await test('a waiting issue asks by itself if its required check does not start',async()=>{
+ const f=await remoteCrashFixture('merge','wait');
+ try{
+  const state=f.read(),{head}=f.config;
+  Object.assign(state,{status:'waiting',waitReason:'check ci',pending:[],seen:[]});
+  state.preset={posted:true,rounds:1,ledger:[],plan:{sources:{},draftWorkflows:[{file:ciFile,skips:true,ready:true,late:false,names:['ci'],starts:[]}]}};
+  state.brief.github.requiredChecks=['ci'];fixtureAtomic(f.config.stateFile,state);
+  fixtureAtomic(path_(f,'issue.json'),{title:'Fixture',body:'',comments:[],documents:{}});
+  fixtureAtomic(require('node:path').join(f.control,'view.json'),{requiredApp:15368,draft:false,runs:[workflowRun(60,ciFile,{ci:'skipped'})]});
+  const ended=await remoteResult(f.runtime.run(f.state.id),'question about the check');
+  assert.equal(ended.status,'blocked',ended.error);assert.match(ended.question.text,/^GitHub does not run the required check ci\. It was skipped again/);
+  assert.equal(f.lines(f.config.native).length,0);assert.equal(f.lines(f.config.calls).filter(row=>row.method!=='GET').length,0);assert(head);
+ }finally{await f.cleanup();}
+});
+await test('only the newest run of a workflow that is no longer skipped counts, also if it runs for a push as well',async()=>{
+ const {draftWorkflows}=require('../container/cx-workflow-issue.cjs'),{failedRequired}=require('../container/cx-workflow');
+ const text='on:\n  push:\n  pull_request:\n    types: [opened, synchronize, ready_for_review]\njobs:\n  ci:\n    if: github.event.pull_request.draft != true';
+ const judge=async(runs,draft=false)=>{
+  const f=fixture();
+  f.state.preset={plan:{draftWorkflows:draftWorkflows([[ciFile,text]],'main')}};f.state.brief.github.requiredChecks=['ci'];
+  Object.assign(f.world,{draft,requiredApp:15368,runs});
+  const {checks}=await f.backend.reconcile(f.state);f.consume();
+  return {f,checks,failures:failedRequired({},checks).failures};
+ };
+ const push=(id,end)=>workflowRun(id,ciFile,{ci:end},'push'),pull=(id,end)=>workflowRun(id,ciFile,{ci:end});
+ // Both share one concurrency group, so GitHub cancels the older one.
+ for(const runs of [[push(50,'cancelled'),pull(51,'success')],[pull(50,'cancelled'),push(51,'success')]]){
+  const {f,checks,failures}=await judge(runs);
+  assert.deepEqual([checks.successful,failures],[true,[]]);
+  assert(await f.approve());assert(f.world.merged);
+ }
+ // The newest one still counts, and a skipped one never hides what the other has found.
+ for(const runs of [[push(50,'success'),pull(51,'cancelled')],[pull(50,'success'),push(51,'failure')],[pull(50,'success'),push(51,null)],[push(50,'failure'),pull(51,'skipped')],[push(50,null),pull(51,'skipped')]]){
+  const {f,checks}=await judge(runs);
+  assert.equal(checks.successful,false);assert.equal(await f.approve(),false);assert(!f.world.merged,JSON.stringify(runs.map(run=>run.conclusion)));
+ }
+ // On a draft, the run for the pull request says what is missing, also behind a newer push.
+ const {f,checks}=await judge([pull(50,'skipped'),workflowRun(51,ciFile,{other:'success'},'push')],true);
+ assert.deepEqual(checks.afterDraft,['ci']);assert.equal(await f.approve(),false);assert.deepEqual([f.world.draft,f.world.merged],[false,false]);
 });
 await test('jobs that start when a draft is marked ready are seen before the merge',async()=>{
  let time=Date.parse('2026-01-01T00:00:00Z');
@@ -1339,6 +1429,35 @@ await test('jobs that start when a draft is marked ready are seen before the mer
  const off=await make();off.world.workflows=[{path:lintFile,state:'disabled_manually'}];
  assert(await finish(off));assert(off.world.merged);
 });
+await test('CX also waits for these jobs if the owner has marked the draft ready',async()=>{
+ let time=Date.parse('2026-01-01T00:00:00Z');
+ const make=async draft=>{
+  const f=fixture({options:{now:()=>time}});
+  f.state.preset={plan:{draftWorkflows:require('../container/cx-workflow-issue.cjs').draftWorkflows([[lintFile,'on:\n  pull_request:\n    types: [opened, ready_for_review]\njobs:\n  lint: {}']],'main')}};
+  f.state.brief.github.requiredChecks=['ci'];
+  Object.assign(f.world,{draft,requiredApp:15368,runs:[workflowRun(50,ciFile,{ci:'success'}),workflowRun(51,lintFile,{lint:'success'})]});
+  await f.backend.reconcile(f.state);f.consume();
+  return f;
+ };
+ const finish=f=>f.backend.finish(f.state,{role:'coordinator'});
+ // Right before the approval, and again after the draft came back.
+ const f=await make(true);
+ for(let n=0;n<2;n++){
+  time+=600000;
+  if(n){f.world.draft=true;await f.backend.reconcile(f.state);f.consume();}
+  f.world.draft=false;
+  assert.equal(await f.approve(),false);assert(!f.world.merged);
+  assert.equal(f.state.waitReason,'Jobs that start now that the PR is ready: '+lintFile);
+  time+=119000;assert.equal(await finish(f),false);assert(!f.world.merged);
+ }
+ f.world.runs.push(workflowRun(60,lintFile,{lint:'failure'}));
+ await finish(f);f.consume();assert.equal(await f.approve(),false);assert(!f.world.merged);
+ f.world.runs.splice(-1,1,workflowRun(60,lintFile,{lint:'success'}));
+ await f.backend.reconcile(f.state);f.consume();assert(await f.approve());assert(f.world.merged);
+ assert(!f.world.requests.some(row=>row.url==='graphql'));
+ // It never was a draft, and its first run is there.
+ const open=await make(false);assert(await open.approve());assert(open.world.merged);
+});
 await test('a required check that starts only when the draft is ready does not hold the draft',async()=>{
  const f=fixture();
  f.state.preset={plan:{draftWorkflows:require('../container/cx-workflow-issue.cjs').draftWorkflows([[ciFile,'on:\n  pull_request:\n    types: [ready_for_review]\njobs:\n  ci: {}']],'main')}};
@@ -1346,83 +1465,98 @@ await test('a required check that starts only when the draft is ready does not h
  Object.assign(f.world,{draft:true,requiredApp:15368,runs:[workflowRun(51,lintFile,{lint:'success'})]});
  assert.deepEqual((await f.backend.reconcile(f.state)).checks.afterDraft,['ci']);f.consume();
  assert.equal(await f.approve(),false);
- assert.deepEqual([f.world.draft,f.world.merged],[false,false]);assert.match(f.state.waitReason,/^check ci$/);
+ assert.deepEqual([f.world.draft,f.world.merged],[false,false]);assert.equal(f.state.waitReason,'Checks that start now that the PR is ready: ci');
  f.world.runs.push(workflowRun(60,ciFile,{ci:'success'}));
  await f.backend.reconcile(f.state);f.consume();
  assert(await f.approve());assert(f.world.merged);
 });
-for(const preset of [false,true])for(const close of [false,true])await test('checks that end after the merge decide how the workflow ends, preset='+preset+', close='+close,async()=>{
- const {closureReview,unconfirmedMerge}=require('../container/cx-workflow-github.cjs');
- const merged=async late=>{
-  const f=fixture();
-  if(preset)f.state.preset={posted:true,rounds:1,plan:{}};
-  if(close){f.state.brief.actions.push('close-issue');f.state.brief.github.completeIssue=true;}
-  f.state.brief.github.requiredChecks=['ci'];
-  Object.assign(f.world,{requiredApp:15368,runs:[workflowRun(50,ciFile,{ci:'success'})],lateRun:workflowRun(60,lintFile,{lint:late})});
-  await f.backend.reconcile(f.state);f.consume();
-  const done=await f.approve();f.state.active=null;
-  assert(f.world.merged);
-  return {f,done,state:f.state,lint:result=>{f.world.runs=[...f.world.runs.filter(run=>run.id!==60),workflowRun(60,lintFile,{lint:result})];},
-   writes:()=>f.world.requests.filter(row=>row.method!=='GET').map(row=>row.method)};
+for(const [preset,close] of [[false,true],[false,false],[true,false],[true,true]])await test('checks that change during the merge, preset='+preset+', close='+close,async()=>{
+ const {closureReview,unconfirmedMerge}=require('../container/cx-workflow-github.cjs'),reviewed=preset&&close;
+ const merged=async(late,plan={},change={})=>{
+  const f=fixture(),{state,world,backend}=f;
+  if(preset)state.preset={posted:true,rounds:1,plan};
+  if(close){state.brief.actions.push('close-issue');state.brief.github.completeIssue=true;}
+  state.brief.github.requiredChecks=['ci',...plan.discovery?['deep']:[]];
+  Object.assign(world,{requiredApp:15368,runs:[workflowRun(50,ciFile,{ci:'success'})],lateRun:workflowRun(60,lintFile,late)},change);
+  await backend.reconcile(state);f.consume();
+  assert.equal(await f.approve(),false);state.active=null;assert(world.merged);
+  return {f,state,world,late:jobs=>{world.runs=[world.runs[0],workflowRun(60,lintFile,jobs)];},resume:()=>backend.resumeClosure(state),
+   writes:()=>world.requests.filter(row=>row.method!=='GET').map(row=>row.method)};
  };
+ if(reviewed){  // The last review looks at it, as before.
+  for(const jobs of [{lint:'success'},{lint:null},{lint:'failure'},{lint:'skipped'}]){
+   const {state,writes}=await merged(jobs);
+   assert.deepEqual([state.status,state.next,unconfirmedMerge(state),writes()],['ready','review',true,['PUT']]);
+  }
+  return;
+ }
  const closed=close?['PUT','PATCH']:['PUT'];
- // They have passed already.
- const passed=await merged('success');
- assert.equal(passed.done,true);assert.deepEqual([passed.state.status,passed.writes()],['completed',closed]);
- // They still run. CX waits, and nothing counts as passed before it has.
- const open=await merged(null);
- assert.equal(open.done,false);
- for(let n=0;n<2;n++){
-  assert.deepEqual([open.state.status,open.state.pending,open.writes()],['waiting',[],['PUT']]);
-  assert.match(open.state.waitReason,/^Pull request #7 is merged\. CX still waits for checks that were not finished: Actions run 60 in_progress$/);
-  assert.equal(await open.f.backend.finishMerged(open.state),false);
+ for(const [jobs,words] of [[{lint:null},/These have not passed: Actions run 60 in_progress\. Resume this workflow when they have\. Otherwise look at pull request #7/],
+  [{lint:'failure'},/Actions run 60 failure/],[{ci:'failure'},/check ci, Actions run 60 failure/],[{ci:'skipped'},/These have not passed: check ci\./]]){
+  const m=await merged(jobs);
+  for(let n=0;n<2;n++){
+   assert.deepEqual([m.state.status,m.writes()],['blocked',['PUT']]);
+   assert.match(m.state.error,words);assert.equal(/close issue #25 on GitHub/.test(m.state.error),close);
+   assert(closureReview(m.state));await m.resume();
+  }
+  // A new comment or another title needs more than passed checks.
+  const before=structuredClone(m.state);m.late({lint:'success'});
+  for(const change of [{feedback:[{id:77,author_association:'OWNER',body:'Wait',updated_at:'late'}]},{title:'Another Title'}]){
+   const old={feedback:m.world.feedback,title:m.world.title};
+   for(const key of Object.keys(m.state))delete m.state[key];Object.assign(m.state,structuredClone(before));Object.assign(m.world,change);
+   await m.resume();
+   assert.deepEqual([m.state.status,m.writes()],['blocked',['PUT']]);assert.match(m.state.error,/Not only checks have changed/);
+   assert(!closureReview(m.state));Object.assign(m.world,old);
+  }
+  for(const key of Object.keys(m.state))delete m.state[key];Object.assign(m.state,structuredClone(before));
+  await m.resume();
+  assert.deepEqual([m.state.status,m.writes(),m.state.error],['completed',closed,undefined]);
  }
- open.lint('success');
- assert.equal(await open.f.backend.finishMerged(open.state),true);
- assert.deepEqual([open.state.status,open.writes(),open.state.github.lateChecks],['completed',closed,undefined]);
- // They have failed. The owner hears what to do, and can continue when they have passed.
- const bad=await merged('failure');
- assert.equal(bad.done,false);
- for(const again of [false,true]){
-  if(again)await bad.f.backend.resumeClosure(bad.state);
-  assert.deepEqual([bad.state.status,bad.writes()],['blocked',['PUT']]);
-  assert.match(bad.state.error,/^Pull request #7 is merged, but these checks did not pass afterwards: https:\/\/github\.com\/owner\/repo\/actions\/runs\/60 \(failure\)\. .*start them again on GitHub and resume this workflow.*open a new issue/);
-  assert.equal(/Should CX close issue #25/.test(bad.state.error),preset&&close);
-  assert.equal(unconfirmedMerge(bad.state),preset&&close,'The answer of the owner leads to a last review');
-  assert(closureReview(bad.state));
+ // Nothing finishes by itself. A job that GitHub skips because the pull request is closed stops nobody who resumes.
+ for(const jobs of [{lint:'success'},{backport:'skipped'}]){
+  const m=await merged(jobs);
+  assert.deepEqual([m.state.status,m.writes()],['blocked',['PUT']]);assert.match(m.state.error,/All checks have passed in the end\. Resume this workflow to finish it/);
+  await m.resume();assert.deepEqual([m.state.status,m.writes()],['completed',closed]);
  }
- bad.lint(null);await bad.f.backend.resumeClosure(bad.state);
- assert.deepEqual([bad.state.status,bad.state.error],['waiting',undefined]);
- bad.lint('success');assert.equal(await bad.f.backend.finishMerged(bad.state),true);
- assert.deepEqual([bad.state.status,bad.writes()],['completed',closed]);
- // A new comment or another title still needs a look, also if the checks have passed.
- for(const change of [{feedback:[{id:77,author_association:'OWNER',body:'Wait',updated_at:'late'}]},{title:'Another Title'}]){
-  const late=await merged(null);
-  Object.assign(late.f.world,change);late.lint('success');
-  assert.equal(await late.f.backend.finishMerged(late.state),false);
-  assert.deepEqual([late.state.status,late.writes()],[preset&&close?'ready':'blocked',['PUT']]);
-  if(!(preset&&close))assert.match(late.state.error,/new evidence needs review/);
+ // What the review required counts. A workflow that is switched on later can never report for this commit.
+ if(preset){
+  const deep='.github/workflows/deep.yml',plan={discovery:{jobs:[{file:ciFile,names:['ci']},{file:deep,names:['deep']}]}};
+  const m=await merged({lint:'success'},plan,{free:true,workflows:[{path:deep,state:'disabled_manually'}]});
+  m.world.workflows[0].state='active';
+  await m.resume();assert.deepEqual([m.state.status,m.writes()],['completed',closed]);
  }
- // The owner has answered, after the job was started again. Its end comes before the last review.
- if(preset&&close){
-  const asked=await merged('failure');
-  assert.equal(await asked.f.backend.awaitLateChecks(asked.state),false,'Nothing runs, so the answer decides');
-  Object.assign(asked.state,{status:'ready',revision:2});asked.lint(null);
-  assert.equal(await asked.f.backend.awaitLateChecks(asked.state),true);assert.equal(asked.state.status,'waiting');
-  asked.lint('success');assert.equal(await asked.f.backend.finishMerged(asked.state),false);
-  assert.deepEqual([asked.state.status,unconfirmedMerge(asked.state),asked.writes()],['ready',true,['PUT']]);
-  asked.state.active={phase:'review'};await asked.f.backend.confirmCompletion(asked.state,{head:a,completeIssue:true});
-  assert.deepEqual([asked.state.status,asked.writes()],['completed',closed]);
- }
- // An older CX stopped here for good, although only the checks had changed.
- const old=await merged('failure');
- const event=data=>({event:{event:'metadata',data:{...old.state.github.snapshot,...data}}});
- delete old.state.github.lateChecks;delete old.state.github.completion;
- old.state.error='Merge confirmed; new evidence needs review before any issue closure';
- old.state.pending=[event({title:'Another Title'})];assert(!closureReview(old.state));
- old.state.pending=[event()];assert(closureReview(old.state));
- old.lint('success');await old.f.backend.resumeClosure(old.state);
- assert.deepEqual([old.state.status,old.writes()],['completed',closed]);
+});
+await test('only the owner closes an issue whose required check failed on the merged commit',async()=>{
+ const f=await remoteCrashFixture('close-issue','wait');
+ try{
+  const start=f.read(),check={context:'ci',appId:15368},row={id:101,name:'ci',appId:15368,status:'completed'},confirmed=[];
+  start.preset={posted:true,rounds:1,ledger:[],plan:{sources:{}}};start.coordinator=uuid;
+  const backend={closedAlready:async()=>false,confirmCompletion:async state=>{confirmed.push(state.revision);state.status='completed';}};
+  const look=async(observation,{action='approve',state=structuredClone(start),checks={}}={})=>{
+   const {head}=f.config;
+   Object.assign(state,{status:'ready',active:null,pending:[]});
+   state.github={repository:'owner/repo',pr:7,issue:25,writes:[],merge:{head,commit:c,pr:7},...state.github,
+    snapshot:{head,checks:{required:[check],missing:[check],observations:[{...row,...observation}],statuses:[],actions:[],...checks}}};
+   confirmed.length=0;
+   await f.runtime.reviewCompletion(state,backend,undefined,async()=>({head,action,completeIssue:action==='approve',summary:'Every requirement has evidence',feedback:''}));
+   return state;
+  };
+  let state=await look({conclusion:'failure'});
+  for(let n=0;n<2;n++){
+   assert.deepEqual([state.status,state.question.onlyOwner,state.github.completion.asked,confirmed],['blocked',true,true,[]]);
+   assert.match(state.error,/^Pull request #7 is merged, .*Required checks have failed on the merged commit: ci\. Every requirement has evidence\. Is the issue complete as it is/);
+   state=await look({conclusion:'failure'},{state});  // Recovered without an answer
+  }
+  state.revision++;  // The answer of the owner
+  await look({conclusion:'failure'},{state});assert.deepEqual(confirmed,[state.revision]);
+  // Everything else is for the last review alone.
+  const never={unstarted:[{run:50,attempt:1,name:'ci',jobs:[101]}]};
+  for(const [observation,checks] of [[{conclusion:'success'},{missing:[]}],[{status:'in_progress',conclusion:null}],[{conclusion:'skipped'}],[{conclusion:'cancelled'}],[{conclusion:'failure'},never],
+   [{conclusion:'success'},{missing:[],actions:[{id:60,status:'completed',conclusion:'failure'}]}]]){
+   await look(observation,{checks});assert.equal(confirmed.length,1,JSON.stringify([observation,checks]));
+  }
+  state=await look({conclusion:'failure'},{action:'blocked'});assert.match(state.error,/Required checks have failed/);assert.equal(state.question.onlyOwner,true);
+ }finally{await f.cleanup();}
 });
 await test('CX does not wait for a workflow that is switched off on GitHub, unless GitHub requires its check',async()=>{
  const nightly='.github/workflows/nightly.yml';
@@ -1905,8 +2039,7 @@ await test('a live merge tip with a stale open PR supersedes only unchanged meta
   assert(state.pending.some(({event})=>event.data.base===c && event.data.state==='open'));
   // Even a transient edit must block after GitHub returns the original values.
   Object.assign(world,before,{merged:true,tip:c});
-  // A job that somebody has started again counts as it ended.
-  const clean=!Object.keys(change).length||change.attempt===2;
+  const clean=!Object.keys(change).length;
   assert.equal(await finish(),clean);
   assert.equal(world.issueClosed,clean);
   if(!clean)assert.match(state.error,/new evidence/);
@@ -2251,31 +2384,7 @@ await test('service boots retain legacy and current pause through pending/confir
   }finally{process.chdir(cwd);await stopRemoteRun(f,running);await f.cleanup();}
  }
 });
-for(const end of ['success','failure'])await test('a job that is started again during a merge is awaited before the issue is closed, end='+end,async()=>{
- const f=await remoteCrashFixture('close-issue','request',{async:'pending',pending:false});let running;
- const kinds=kind=>f.lines(f.config.calls).filter(row=>row.kind===kind).length;
- try{
-  await f.stopChildren();await f.runtime.main(['recover',f.state.id,'--reconciled']);
-  f.view({merged:true,attempt:2,runStatus:'queued',runConclusion:null});
-  running=f.runtime.run(f.state.id);running.catch(f.fail);
-  await f.waitFor(()=>f.read().github.lateChecks&&f.read().status==='waiting','wait for the job');
-  assert.match(f.read().waitReason,/^Pull request #7 is merged\. CX still waits for checks that were not finished: Actions run 50 queued$/);
-  assert.equal(kinds('close-issue'),0);
-  f.view({merged:true,attempt:2,runConclusion:end});
-  fixtureAppend(path_(f,'watch-events.jsonl'),{event:'checks',deliveryId:'job-ended',source:'github',target:'owner/repo',data:{}});
-  const ended=await remoteResult(running,'end of the late job');running=null;
-  assert.equal(ended.status,end==='success'?'completed':'blocked',ended.error);
-  if(end==='failure'){
-   assert.match(ended.error,/these checks did not pass afterwards: .*runs\/50 \(failure\)/);
-   f.view({merged:true,attempt:3});
-   const log=console.log;console.log=()=>{};
-   try{running=f.runtime.main(['resume',f.state.id]);await remoteResult(running,'resume after another try');running=null;}finally{console.log=log;}
-   assert.equal(f.read().status,'completed',f.read().error);
-  }
-  assert.deepEqual([kinds('merge'),kinds('close-issue'),f.lines(f.config.native).length],[1,1,1]);
- }finally{await stopRemoteRun(f,running);await f.cleanup();}
-});
-for(const change of ['feedback','local-head','brief-revision'])await test('post-crash '+change+' invalidates stale issue-closure authority',async()=>{
+for(const change of ['feedback','ci-attempt','local-head','brief-revision'])await test('post-crash '+change+' invalidates stale issue-closure authority',async()=>{
  const fs=require('node:fs'),path=require('node:path');const f=await remoteCrashFixture('close-issue','request',{async:'pending',pending:false});let running;
  try{
   await f.stopChildren();await f.runtime.main(['recover',f.state.id,'--reconciled']);
@@ -2283,8 +2392,13 @@ for(const change of ['feedback','local-head','brief-revision'])await test('post-
    const revised={...f.read().brief,acceptance:['New owner acceptance requires new review']},file=path.join(f.dir,'revised.json');fixtureAtomic(file,revised);const log=console.log;console.log=()=>{};try{await f.runtime.main(['revise',f.state.id,'--brief',file,'--authorize']);}finally{console.log=log;}await f.runtime.main(['recover',f.state.id,'--reconciled']);assert.equal(f.read().revision,4);
   }
   if(change==='local-head'){fs.writeFileSync(path.join(f.config.repo,'source'),'New local head');f.git(['add','source']);f.git(['commit','-qm','Refs #25']);assert.notEqual(f.git(['rev-parse','HEAD']),f.config.head);}
-  f.view({merged:true,...(change==='feedback'?{feedback:[{id:444,author_association:'OWNER',body:'UNTRUSTED_POST_CRASH_FINDING',updated_at:'new'}]}:{})});
+  f.view({merged:true,...(change==='feedback'?{feedback:[{id:444,author_association:'OWNER',body:'UNTRUSTED_POST_CRASH_FINDING',updated_at:'new'}]}:change==='ci-attempt'?{attempt:2,runStatus:'queued',runConclusion:null}:{})});
   running=f.runtime.run(f.state.id);const blocked=await remoteResult(running,'stale closure evidence');running=null;assert.equal(blocked.status,'blocked');assert.match(blocked.error,/new evidence/);assert.equal(blocked.accepted,null);assert.equal(blocked.corrections,2);assert.equal(blocked.coordinator,uuid);assert.equal(f.lines(f.config.native).length,1);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='merge').length,1);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='close-issue').length,0);assert(!JSON.parse(fs.readFileSync(f.config.world)).issueClosed);
+  if(change==='ci-attempt')for(const [view,end] of [[{},'blocked'],[{runConclusion:'failure'},'blocked'],[{runConclusion:'success'},'completed']]){
+   if(view.runConclusion)f.view({merged:true,attempt:2,...view});
+   const log=console.log;console.log=()=>{};try{running=f.runtime.main(['resume',f.state.id]);await remoteResult(running,'resume with changed checks');running=null;}finally{console.log=log;}
+   assert.equal(f.read().status,end,f.read().error);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='close-issue').length,end==='completed'?1:0);assert.equal(f.lines(f.config.native).length,1);
+  }
   if(change==='feedback'){
    await f.runtime.main(['recover',f.state.id,'--reconciled']);fs.writeFileSync(path.join(f.control,'wait'),'owner decision needed');running=f.runtime.run(f.state.id);running.catch(f.fail);await f.waitFor(()=>f.read().status==='waiting'&&!f.read().active&&f.lines(f.config.native).length===2,'coordinator receives new feedback');assert(f.lines(f.config.native).at(-1).input.includes('UNTRUSTED_POST_CRASH_FINDING'));assert.equal(f.read().corrections,2);await f.runtime.main(['pause',f.state.id]);await remoteResult(running,'feedback wait pause');running=null;assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='close-issue').length,0);
   }
