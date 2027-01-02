@@ -145,7 +145,7 @@ def next_command(row, status, managed=True, root=None, saved=None, missing=False
                 row.get('active') or row.get('action') or row.get('consumer') or
                 row.get('busy') or (row.get('github') or {}).get('intent')):
             return f'cx workflows issues --resume {batch} --authorize --background'
-    if status in ('interrupted', 'needs-recovery', 'stopped') or missing and status == 'blocked':
+    if status in ('interrupted', 'needs-recovery', 'stopped') or missing and status in ('blocked', 'waiting-for-user'):
         prefix = 'cx workflows' if managed or batch else 'cx-workflow'
         spawn = (row.get('active') or {}).get('nativeSpawn') or {}
         unresolved = row.get('unresolvedChild') is True
@@ -161,8 +161,9 @@ def next_command(row, status, managed=True, root=None, saved=None, missing=False
             else:
                 unresolved = spawn.get('child') or spawn.get('children') or pending_intent(root, row['active'])
         if missing and not batch:  # See cancel_removed in cx-workflow-host.py for what it can cancel.
-            dispatched = spawn.get('phase') == 'implement' or row.get('unresolvedChild') is True
-            return (f"cx workflows recover {row['id']} --reconciled --container-gone" if saved in ('waiting', 'needs-recovery') and not dispatched
+            refuses = (spawn.get('phase') == 'implement' or row.get('unresolvedChild') is True
+                       or root and any(os.path.lexists(root/name) for name in ('control.json', 'host-restart.json')))
+            return (f"cx workflows recover {row['id']} --reconciled --container-gone" if saved in ('waiting', 'needs-recovery') and not refuses
                     else f"cx workflows remove {row['id']}")
         abandon = ' --abandon-native' if unresolved and not (row.get('github') or {}).get('intent') else ''
         return f"{prefix} recover {row['id']} --reconciled{abandon}"
@@ -715,7 +716,8 @@ def supplement_projection(row, store):
 def supplement_projections(data_home, rows):
     pending = {}
     for row in rows:
-        if not row.get('authorizedAt') or (row.get('nextCommand') and row.get('action')):
+        command = row.get('nextCommand')
+        if not row.get('authorizedAt') or command and (row.get('action') or ends_deleted(command)):
             pending.setdefault(row['context'], []).append(row)
     if not pending:
         return

@@ -548,8 +548,10 @@ os.read(0, 1)
             gone = SimpleNamespace(returncode=1, stdout='', stderr='Error: No such object: '+name)
             cancels, removes = 'cx workflows recover '+B+' --reconciled --container-gone', 'cx workflows remove '+B
             review, work = dict(id=C, nativeSpawn=dict(phase='review')), dict(id=C, nativeSpawn=dict(phase='implement', child=A))
-            for status, active, listed, expected in (('needs-recovery', review, True, cancels), ('needs-recovery', work, True, removes), ('waiting', None, False, cancels),
-                                                     ('ready', review, False, removes), ('paused', None, False, removes), ('blocked', None, False, removes)):
+            for status, active, listed, expected, left in (
+                    ('needs-recovery', review, True, cancels, None), ('needs-recovery', work, True, removes, None), ('needs-recovery', None, False, removes, 'host-restart.json'),
+                    ('waiting', None, False, cancels, None), ('waiting', None, False, removes, 'control.json'), ('ready', review, False, removes, None),
+                    ('paused', None, False, removes, None), ('blocked', None, False, removes, None), ('waiting-for-user', None, False, removes, None)):
                 row = dict(schema=1, id=B, platform='codex', title='task', status=status, updated=1, brief=dict(task='task', platform='codex'), context='a'*64,
                            active=active, action=active and C, unresolvedChild=active is work)
                 for file in (root/(B+'.json'), store/'state.json'):
@@ -557,7 +559,9 @@ os.read(0, 1)
                 for file in (root/(B+'.json'), store/'state.json', registry, marker):
                     file.chmod(0o600)
                     os.utime(file, (10, 10))
-                with self.subTest(status=status, active=active):
+                if left:  # CX cancels nothing as long as this is there.
+                    (store/left).write_text('{}')
+                with self.subTest(status=status, active=active, left=left):
                     with patch.object(host.subprocess, 'run', return_value=gone), patch('sys.stdout', new_callable=io.StringIO) as output:
                         host.control(directory, 'status', B)
                         shown = [json.loads(output.getvalue())]
@@ -580,6 +584,31 @@ os.read(0, 1)
                         with patch.object(host.subprocess, 'run', return_value=gone):
                             self.assertEqual(host.control(directory, 'recover', B, reconciled=True, container_gone=True), 0)
                         self.assertEqual(json.loads((store/'state.json').read_text())['status'], 'cancelled')
+                    if left:
+                        with patch.object(host.subprocess, 'run', return_value=gone), self.assertRaisesRegex(ValueError, 'Unresolved workflow marker: '+left):
+                            host.control(directory, 'recover', B, reconciled=True, container_gone=True)
+                        (store/left).unlink()
+
+    def test_menu_and_list_see_what_a_deleted_container_left(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CX_ENV_HOME=tmp), patch('subprocess.check_output', return_value=b''):
+            store, data = Path(tmp)/'named+one', Path(tmp)/'data'
+            context = hashlib.sha256(os.fsencode(data)+bytes(1)+os.fsencode(store)).hexdigest()
+            registry, root = data/'workflows'/context, store/'workflows'/B
+            for directory in (registry, root):
+                directory.mkdir(parents=True, mode=0o700)
+                directory.parent.chmod(0o700)
+            projection = dict(id=B, schema=1, context=context, authorizedAt='2026-01-01T00:00:00Z', platform='codex', status='needs-recovery', updated=123, title='Task')
+            state = dict(id=B, status='needs-recovery', brief=dict(platform='codex', task='Task'), active=None)
+            for file, value in ((root/'state.json', state), (registry/(B+'.json'), projection), (registry/(B+'.service.json'), dict(instance='a'*32)), (root/'host-service.json', dict(instance='a'*32))):
+                file.write_text(json.dumps(value))
+                file.chmod(0o600)
+                os.utime(file, (10, 10))
+            for left, expected in ((None, 'cx workflows recover '+B+' --reconciled --container-gone'), ('host-restart.json', 'cx workflows remove '+B)):
+                if left:
+                    (root/left).write_text('{}')
+                (item,), _ = host.snapshots(store, False, '')
+                for display in (read_all_projections(data)[0], item):
+                    self.assertEqual(display['nextCommand'], expected)
 
     def test_intent_consumed_before_child_registration(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CX_ENV_HOME=tmp):
