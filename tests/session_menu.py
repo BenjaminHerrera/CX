@@ -214,6 +214,20 @@ class MenuTests(unittest.TestCase):
         self.assertIsNone(self.menu.active)
         self.bridge.spawn.assert_called_once()
 
+    def test_a_new_conversation_does_not_wait_for_the_list(self):
+        self.menu.start_if_empty = True
+        for operation, started in (('archive', False), ('remove', False), ('list', True)):
+            with self.subTest(operation=operation):
+                self.menu.worker, self.menu.operation = Mock(), operation
+                self.menu.handle(b'n')
+                self.assertEqual((self.bridge.spawn.called, self.menu.opened), (started, not started))
+        # The list arrives later and changes nothing in the new conversation.
+        new = self.bridge.local
+        self.poll_response({'rows': []})
+        self.assertIsNone(self.menu.worker)
+        self.assertIs(self.bridge.local, new)
+        self.bridge.spawn.assert_called_once()
+
     def test_pagination_deletion_refresh_and_empty_state(self):
         self.menu.rows = [dict(self.menu.rows[0], id=f'{i:08x}-1111-4111-8111-111111111111') for i in range(50)]
         self.menu.handle(b'\x1b[6~')

@@ -382,6 +382,11 @@ the bot. It reads the saved states through `cx workflows list` and acts only thr
 commands, with the policy that the owner saved. The bot takes `notice` and `decide` on its
 socket, posts each notice once and returns the ID of the message as the receipt.
 
+**Workflow cards.** The bot keeps one card per workflow and edits it in place. For each
+project it remembers which workflows had ended before its first look. Every other ended
+workflow gets its card and one message, also if it started and ended between two looks or
+while the bot was off.
+
 **Timers.** `/timer` stores a text and a time under the conversation ID in the bot's
 private state. A due timer enters the same queue as a message of the owner, so it has no
 rights of its own. Only the owner can create one, and an assistant cannot. The bot checks
@@ -468,7 +473,9 @@ connection. A new question waits 0.4 seconds, so that the words that explain it
 come first. When the bot joins in the middle of a turn, it adds what the channel
 misses of this turn.
 
-Only the host can write a delivery request. The PTY supervisor checks the
+Only the host can write a delivery request. The PTY supervisor waits for a
+second without a key. Text that was typed in the last ten seconds must also be on
+the screen, without a change for a second. The supervisor checks the
 display generation and composer, claims the request once and holds keyboard
 input through draft stashing, bracketed pastes and Enter. It rechecks the
 display between stages. If a redraw, state read or lock is late, the supervisor
@@ -493,7 +500,8 @@ the conversation. The bot tries again later.
 | Codex, both | `thread/backgroundTerminals/list`, child threads | `thread/tokenUsage/updated` | `account/rateLimits/read` and `updated` |
 
 The hooks keep the tasks of the last Stop event in their private file, so a bot that joins
-later knows them, too. For the limits of a joined Claude session, the bot sends the control
+later knows them, too. A bot that only follows the terminal shows them in its status message.
+For the limits of a joined Claude session, the bot sends the control
 request `get_usage` to a second Claude process in the same container. That process loads no
 conversation, settings, hooks or MCP servers, calls no model and ends right away. Like
 every start of Claude Code, it can update `.claude.json` in the account's profile. Codex
@@ -529,8 +537,10 @@ directory can still identify a workflow worktree by its UUID under the
 default or configured workflow root.
 The bot checks the Codex rollout header or the first Claude record with a
 working directory within 50 lines, with a 4 MiB limit per file. For Codex,
-the session UUID precedes any optional rollout UUID suffix. The bot does not
-read compressed rollouts, so they supply no evidence. The directory counts
+the session UUID precedes any optional rollout UUID suffix. The history helper
+reads the header of compressed rollouts with the same limit and reports where
+conversations without a terminal began. A conversation with two such files has
+no evidence. The directory counts
 only for a conversation that started without a terminal, as workers do
 (`codex exec` with its agents, or `claude --print`), and only while the
 workflow runs or after its records are gone. A finished workflow has recorded
@@ -882,7 +892,9 @@ mutation gate serializes ownership publication with archive/delete operations.
 Codex native initialization publishes a conservative starting guard before spawn,
 then replaces it with the authoritative `thread.started` identity; Claude can
 preassign a supported explicit session UUID. Starting and uncertain records block
-mutation until reconciled. Waiting and paused contexts retain ownership. Display
+mutation until reconciled. Opening a conversation during a start is allowed only if its
+native file proves that it began outside of this workflow's worktree, where every worker
+starts. Waiting and paused contexts retain ownership. Display
 projections cannot authorize mutation or establish liveness.
 
 Claude subagent membership uses a separate `kind: "claude-subagent"` record with

@@ -1591,20 +1591,26 @@ class Menu(Case):
         cleaned = self.workflow('codex', 'completed')
         (cleaned / 'state.json').unlink()
         cwd = f'/cx-env/workflows/{cleaned.name}/worktree'
-        for name in ('mine', 'suffix', 'plain'):
+        starts = {}
+        for name in ('mine', 'suffix', 'plain', 'compressed', 'elsewhere', 'both'):
             identity = self.ONE if name == 'mine' else str(uuid.uuid4())
             ConversationFile(self.data, 'codex', identity).note(str(self.project), 'work')
             records.append(dict(agent='codex', id=identity, name=name, archived=True))
-            file = self.native_start('codex', identity, '/workspace' if name == 'mine' else cwd, archived=True)
+            if name in ('compressed', 'elsewhere', 'both'):
+                starts[identity] = '/workspace' if name == 'elsewhere' else cwd
+                if name != 'both':
+                    continue
+            file = self.native_start('codex', identity, '/workspace' if name in ('mine', 'both') else cwd, archived=True)
             if name == 'suffix':
                 file.rename(file.with_name(f'{file.stem}_{self.ONE}.jsonl'))
+        (self.home / 'starts.json').write_text(json.dumps(starts))
         self.rows(*records)
         bot = await self.begin()
         await self.until(lambda: bot.rows)
         bot.view['archived'] = True
-        self.assertEqual([row['name'] for row in bot.visible()], ['mine'])
+        self.assertEqual([row['name'] for row in bot.visible()], ['mine', 'elsewhere', 'both'])  # A plain file counts more.
         bot.store.state['show_workflows'] = True
-        self.assertEqual([row['name'] for row in bot.visible() if row.get('workflow')], ['suffix', 'plain'])
+        self.assertEqual([row['name'] for row in bot.visible() if row.get('workflow')], ['suffix', 'plain', 'compressed'])
 
     async def test_completed_workflow_channels_follow_native_titles_and_replies(self):
         agents = ('claude', 'codex')
@@ -1721,6 +1727,27 @@ class Menu(Case):
             await bot.tell_update()
             await bot.tell_update()
             self.assertEqual((texts().count('could not be installed'), texts().count('To try it again, send `/update`'), state()), (1, 1, None))
+
+            # An automatic update failed just before. That belongs to the workflows, and the one that runs is still told here.
+            await send('install:3.0.1')
+            update.change(self.data, failed=dict(version='3.0.1', reason='No connection', at=time.time()))
+            await bot.tell_update()
+            self.assertEqual((texts().count('No connection'), texts(bot.store.state['board']).count('No connection')), (0, 1))
+            self.assertEqual(state()['version'], '3.0.1')
+            update.change(self.data, failed=dict(version='3.0.1', reason='No memory left', at=time.time(), asked=True))
+            await bot.tell_update()
+            await bot.tell_update()
+            self.assertEqual((texts().count('No memory left'), texts(bot.store.state['board']).count('No memory left'), state()), (1, 0, None))
+
+            # Somebody asks at the moment when an automatic failure is posted.
+            update.change(self.data, failed=dict(version='3.0.1', reason='No space at all', at=time.time()))
+
+            async def announce(*values, post=bot.announce):
+                await send('install:3.0.1')
+                return await post(*values)
+            with mock.patch.object(bot, 'announce', announce):
+                await bot.tell_update()
+            self.assertEqual((texts().count('No space at all'), state()['channel']), (0, menu))
 
             # The computer restarted in the middle.
             await send('install:3.0.1')
@@ -2250,6 +2277,7 @@ class ClaudeTerminal:
     def __init__(self, home, root, identity):
         self.menu = SimpleNamespace(data_home=home, opened=False)
         self.help = SimpleNamespace(opened=False)
+        self.renewal = SimpleNamespace(heard=0, typed=None)
         self.local = (42, SimpleNamespace(pid=os.getpid()))
         self.phone = self.escape = self.dialog = False
         self.terminal = SimpleNamespace(input=b'', pasting=False, display=self)
@@ -2272,12 +2300,12 @@ class ClaudeTerminal:
         rows = [row for line in text.split('\n') for row in textwrap.wrap(line, 77, break_on_hyphens=False) or ['']]
         above = max(0, len(rows)-6)
         rows = ['❯\xa0' + rows[0], *('  ' + row for row in rows[1:])][above:]
-        x = 2 if self.at_start or not self.draft else 2 + sum(max(0, screen.wcwidth(c)) for c in rows[-1][2:])
+        x = 2 if self.at_start or not self.draft else 2 + sum(max(0, screen.wcwidth(c)) for c in rows[-1][2:]) + len(self.draft) - len(self.draft.rstrip(' '))
         lines = ['', '● high · /effort' + (' · draft stashed' if self.stashed else ''),
                  (f'─── ↑ {above} more ' if above else '').ljust(80-len(self.label), '─') + self.label,
                  *(row if self.draft else row[:2]+f'\x1b[{self.grey}m'+row[2:]+'\x1b[m' for row in rows),
                  '─'*80, '  ⏵⏵ auto mode on (shift+tab to cycle)']
-        y = 4 if x == 2 else 3+len(rows)
+        y = 4 if self.at_start or not self.draft else 3+len(rows)
         if self.dialog:
             lines, y = ['', '─'*80, 'Confirm?', '  ❯ No', 'enter to confirm · esc to cancel'], 4
         view = screen.Pane(80, 24, lambda data: None)
@@ -2400,7 +2428,7 @@ class ClaudePicker(ClaudeTerminal):
                 assert not self.broken
                 if self.picker == '/model':
                     self.model = self.selected
-                    name = {self.default: 'Opus 5.6 (default)', 'Fable': 'Fable 5.2'}.get(self.model, self.model)
+                    name = {self.default: 'Opus 5.6 (default)', 'Opus': 'Opus 5.6', 'Fable': 'Fable 5.2'}.get(self.model, self.model)
                     self.output = f'❯ /model ⎿ Set model to {name} for this session only'
                 else:
                     self.effort = self.selected
@@ -2471,6 +2499,7 @@ class Handover(Case):
         for draft, stash, text in [('keep me', '', long), (long, '', 'short'), ('', 'mine', 'after your stash'),
                                    ('', '', 'Thanks ❤️ 👍🏽 go on ⚠️ 🇩🇪 1️⃣'), ('', '', '❤️'),
                                    ('', '', 'above\n' + '─'*20 + '\nbelow'), ('', '', 'Grüße, naïve 日本語 नमस्ते'), ('\n', '', 'after a blank line'),
+                                   ('   ', 'mine', 'after spaces'), ('  ', '', 'after spaces alone'), ('\n ', 'mine', 'after both'),
                                    ('', '', 'one\ntwo\n\n```\ncode\n```'), ('keep me', '', long*2)]:
             with self.subTest(text=text[:20], draft=draft[:20]):
                 term.draft, term.stashed, term.hint = draft, stash, 'Run the tests'
@@ -2478,11 +2507,11 @@ class Handover(Case):
                 for _ in range(4):
                     term.tick()
                 self.assertEqual([prompt.strip() for prompt in term.prompts[-1:]], [text])
-                self.assertEqual((term.draft.strip(), term.stashed), ((draft or stash).strip(), ''))
+                self.assertEqual((term.draft.strip(), term.stashed), (draft.strip() or stash, ''))
                 await self.until(lambda: self.talk.driver.client, 4)  # Recognized as the message from Discord
                 term.hook('Stop')
                 await self.quiet(self.bot, self.channel)
-        self.assertEqual(term.writes.count(b'\r'), 10)
+        self.assertEqual(term.writes.count(b'\r'), 13)
         self.assertNotIn('pasted_content', str(self.discord.texts(self.channel)))
 
     async def test_open_claude_image_after_a_blank_line(self):
@@ -2512,6 +2541,28 @@ class Handover(Case):
                     self.assertEqual((term.draft, term.stashed), (draft, ''))
                     term.hook('Stop')
                     await self.quiet(self.bot, self.channel)
+
+    async def test_open_claude_waits_until_typed_text_is_drawn(self):
+        await self.shared_claude()
+        term = self.term
+        await self.send('message')
+
+        def started(typed, drawn):  # Seconds since the last text and since the last change of the screen
+            term.renewal.typed, term.renewal.heard = time.time() - typed, time.time() - drawn
+            term.tick()
+            return bool(term.writes)
+        for typed, drawn in ((2, 60), (2, .1), (9, .5)):  # Nothing is drawn yet, or just a part.
+            self.assertFalse(started(typed, drawn))
+        term.draft = 'a long text'
+        self.assertTrue(started(3, 1.5))
+        for _ in range(3):
+            term.tick()
+        self.assertEqual((term.prompts, term.draft), (['message'], 'a long text'))
+        term.hook('Stop')
+        await self.quiet(self.bot, self.channel)
+        term.writes.clear()
+        await self.send('again')
+        self.assertTrue(started(11, 60))  # Text that changes nothing does not hold it up for ever.
 
     async def test_open_claude_never_submits_mixed_text(self):
         await self.shared_claude()
@@ -3004,6 +3055,33 @@ class Handover(Case):
         await driver.control(dict(subtype='end-a-task'))
         await self.until(lambda: 'Still running' not in self.footer(channel) and self.footer(channel).startswith('-# 📊 Context'))
         self.assertFalse(self.discord.buttons(self.discord.messages[channel][-1]))
+
+    async def test_background_work_of_a_followed_claude_session(self):
+        """Nobody has written in the channel, so the bot has not joined and only follows the terminal."""
+        await self.shared_claude()
+        self.claude_writes(self.claude_record('u1', 'Look at the CI'))
+        shown = lambda: [m['content'] for m in self.discord.messages[self.channel] if 'Open on your computer' in m['content']]
+        await self.poll_computer(self.bot)
+        self.assertRegex(shown()[0], r'^💻 \*\*Open on your computer\*\* · Last activity <t:\d+:R>$')
+        self.term.hook('UserPromptSubmit', prompt='Look at the CI')
+        tasks = [dict(id=f'b{n}', type='shell', status='running', description=f'Wait for {SECRET} {n}') for n in range(6)]
+        self.term.hook('Stop', last_assistant_message='I wait.', background_tasks=tasks, session_crons=[{}, {}])
+        await self.poll_computer(self.bot)
+        line = lambda n: fr'• Wait for \\\[redacted\\\] {n} · started <t:\d+:R>\n'
+        self.assertRegex(shown()[0], r'(?s)^💻 \*\*Open on your computer.*\n🔄 \*\*Running in the background\*\*\n' + ''.join(map(line, range(5))) + r'• and 1 more\n• ⏰ 2 scheduled prompts$')
+        edits = len(self.discord.requests)
+        await self.poll_computer(self.bot)
+        self.assertEqual(len(self.discord.requests), edits)  # Nothing changed.
+        # The report of a task takes it away, and the end of the session everything.
+        self.term.hook('UserPromptSubmit', prompt='<task-notification>\n<task-id>b0</task-id>\n</task-notification>')
+        await self.poll_computer(self.bot)
+        self.assertNotIn('more', shown()[0])
+        self.assertEqual(len(shown()), 1)
+        self.assertFalse(self.talk.driver)
+        self.note.write_text(json.dumps(dict(json.loads(self.note.read_text()), ended=int(time.time()))))
+        await self.poll_computer(self.bot)
+        self.assertEqual(shown(), [])
+        self.assertIn('💻 Computer session ended.', self.discord.texts(self.channel))
 
     async def test_note_for_codex(self):
         bot = await self.begin()
@@ -3711,14 +3789,17 @@ class Handover(Case):
             writer.close()
 
         self.addCleanup(setattr, relay, 'ROOT', relay.ROOT)
-        relay.ROOT = self.home
+        # The path of a socket has at most 107 characters, and the folder for temporary files can be deep.
+        sockets = tempfile.TemporaryDirectory(dir='/tmp', ignore_cleanup_errors=True)
+        self.addCleanup(sockets.cleanup)
+        relay.ROOT = self.sockets = Path(sockets.name)
         for name, handler in [('server', server), ('client', self.view.client)]:
-            listener = await asyncio.start_unix_server(handler, self.home / name)
+            listener = await asyncio.start_unix_server(handler, self.sockets / name)
             self.addCleanup(listener.close)
         peer = ('import sys;sys.path.insert(0,sys.argv[1]);import cx_codex_open as r;'
                 'r.ROOT=r.Path(sys.argv[2]);r.peer(*sys.argv[3:])')
         patch = mock.patch.object(module.sessions, 'command', return_value=[
-            sys.executable, '-IBc', peer, str(ROOT / 'container'), str(self.home)])
+            sys.executable, '-IBc', peer, str(ROOT / 'container'), str(self.sockets)])
         patch.start()
         self.addCleanup(patch.stop)
         return bot, channel, bot.talks[channel]
@@ -3855,18 +3936,54 @@ class Handover(Case):
         term.dialog = True
         self.assertIn('computer', (await select())['content'])
         term.dialog = False
+        for left in ('  ', '\n'):  # Behind them, /model would be text.
+            self.assertIn('computer', (await self.picker_card(term, left=left))['content'])
+        term.draft = 'unfinished'
         term.hook('UserPromptSubmit', prompt='active')
         self.assertIn('computer', (await select())['content'])
         self.assertEqual(len(term.writes), writes)
         self.assertEqual(term.writes.count(b's'), 5)
 
-    async def picker_card(self, term, *args):
+    async def picker_card(self, term, *args, left='unfinished'):
+        term.draft = left
         job = asyncio.create_task(self.model_card(self.channel, *args))
         while not job.done():
             term.tick()
             await asyncio.sleep(.01)
-        self.assertEqual((term.draft, term.stashed, term.picker), ('unfinished', '', ''))
+        self.assertEqual((term.draft, term.stashed, term.picker), (left, '', ''))
         return await job
+
+    async def test_model_terminal_opens_few_pickers(self):
+        await self.shared_claude()
+        term = ClaudePicker(self.data, self.plugin, self.ONE)
+
+        async def select(*args):
+            before = [term.writes.count(command) for command in (b'/model', b'/effort')]
+            card = await self.picker_card(term, *args)
+            return card, tuple(term.writes.count(command) - count for command, count in zip((b'/model', b'/effort'), before))
+
+        card, opened = await select()
+        self.assertEqual(opened, (1, 1))  # Only /effort knows the levels of a model.
+        card, opened = await select(card, 0, 2)
+        self.assertIn('Fable', card['content'])
+        self.assertEqual(opened, (1, 1))
+        card, opened = await select(card, 0, 1)
+        self.assertIn('Opus', card['content'])
+        self.assertEqual(opened, (1, 0))
+        self.assertEqual([item['label'] for item in card['components'][1]['components'][0]['options']], ['low', 'high'])
+        card, opened = await select(card, 1, 0)
+        self.assertIn('Effort · low', card['content'])
+        self.assertEqual((opened, term.effort), ((1, 1), 'low'))
+        self.assertEqual((await select())[1], (1, 0))
+        # Somebody has changed it on the computer since then.
+        term.model = 'Fable'
+        refused, opened = await select(card, 0, 0)
+        self.assertIn('Settings changed. Reopen /model', refused['content'])
+        self.assertEqual((opened, term.model), ((1, 0), 'Fable'))
+        self.assertIn('Fable', (await select())[0]['content'])
+        # A terminal that CX has not updated yet does not know these levels.
+        with mock.patch.object(module.sessions.terminal.Picker, '__init__', lambda picker, request, draft, levels, start=module.sessions.terminal.Picker.__init__: start(picker, request, draft, {})):
+            self.assertEqual((await select())[1], (1, 1))
 
     async def test_model_terminal_unknown_rows(self):
         await self.shared_claude()
@@ -4016,8 +4133,8 @@ class Handover(Case):
         bot, channel, talk = await self.shared_codex()
         self.view.select()
         self.view.policy = dict(sandbox='read-only', approvalPolicy='on-request')
-        async with await asyncio.start_unix_server(self.view.terminal, self.home / 'terminal'):
-            reader, writer = await asyncio.open_unix_connection(self.home / 'terminal')
+        async with await asyncio.start_unix_server(self.view.terminal, self.sockets / 'terminal'):
+            reader, writer = await asyncio.open_unix_connection(self.sockets / 'terminal')
             self.addCleanup(writer.close)
             writer.write(b'GET / HTTP/1.1\r\nSec-WebSocket-Key: abc\r\n\r\n')
             await reader.readuntil(b'\r\n\r\n')
@@ -4036,7 +4153,7 @@ class Handover(Case):
             self.assertEqual(reply['approvalPolicy'], 'on-request')
             self.assertEqual(self.view.thread, self.ONE)
             # Parent delivery uses a separate native WebSocket bound to the display.
-            parent, peer = await asyncio.open_unix_connection(self.home / self.ONE)
+            parent, peer = await asyncio.open_unix_connection(self.sockets / self.ONE)
             self.addCleanup(peer.close)
             peer.write(b'GET / HTTP/1.1\r\nSec-WebSocket-Key: abc\r\n\r\n')
             await asyncio.wait_for(parent.readuntil(b'\r\n\r\n'), 3)
@@ -4053,7 +4170,7 @@ class Handover(Case):
             self.assertEqual((await receive())['result']['thread']['id'], self.TWO)
             await self.until(lambda: not talk.joined)
             self.assertEqual(self.view.thread, self.TWO)
-            self.assertFalse((self.home / self.ONE).exists())
+            self.assertFalse((self.sockets / self.ONE).exists())
             self.assertEqual(await asyncio.wait_for(parent.read(), 3), b'')
             writer.close()
             await self.until(lambda: self.view.thread is None)
@@ -7281,6 +7398,68 @@ else:
         await bot.poll_workflows()
         self.assertEqual(buttons(), [[], []])
         self.assertEqual(sum(p['prompt'] != '' and 'queue has ended' in p['prompt'] for p in self.lines('prompts')), 0)  # Nothing goes to the assistant.
+
+    async def test_an_issue_that_ends_between_two_looks_is_told_once(self):
+        queue = str(uuid.uuid4())
+        now = lambda ago=0: time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - ago))
+        items = []
+
+        def issue(number, state, updated=None, **more):
+            identity = str(uuid.uuid4())
+            items.append(dict(dict(id=identity, shortId=identity[:8], task=f'issue-{number}', batch=queue, state=state, running=state == 'running', worker='-', elapsedSeconds=20,
+                                   pr=None, nextCommand=None, updated=updated or now()), **more))
+            return items[-1]
+
+        async def poll():
+            (self.home / 'workflows.json').write_text(json.dumps(items))
+            await bot.poll_workflows()
+            await bot.poll_workflows()
+        told = lambda place, number: [bool(m['flags'] & module.SILENT) for m in self.discord.messages.get(place, []) if f'Issue \\#{number}:** Finished' in m['content']]
+        issue(1, 'completed')
+        waits = issue(2, 'ready')
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        await poll()
+        self.assertEqual(bot.store.state['workflows'], {})  # A new bot does not report what was over before.
+        record = dict(id=queue, active=False, project=str(self.project), session='claude:' + bot.store.state['channels'][channel]['id'])
+        module.supervisor.Store(self.data).write(f'{queue}.json', record)
+        issue(3, 'completed')  # It took less than a minute, and its queue has ended with it.
+        waits.update(state='completed')
+        await poll()
+        board = bot.store.state['board']
+        self.assertEqual([told(place, number) for number in (1, 2, 3) for place in (channel, board)], [[], [], [False], [True], [False], [True]])
+        self.assertEqual(len([m for m in self.discord.messages[board] if m.get('embeds')]), 2)
+        # Also while the bot was off, but not what ended long ago, even if it changes later.
+        await self.end(bot)
+        issue(4, 'completed')
+        old = issue(5, 'completed', now(5 * 86400))
+        bot = await self.begin()
+        await poll()
+        old.update(updated=now())
+        await poll()
+        self.assertEqual([told(channel, number) for number in range(1, 6)], [[], [False], [False], [False], []])
+        # A deletion takes the card away. A list from before it is no reason for a new one.
+        gone = items[2]['id']
+        (bot.store.root / ('deleted-workflow-' + gone)).touch(mode=0o600)
+        await bot.removed_items()
+        await poll()
+        self.assertNotIn(gone, bot.store.state['workflows'])
+        items.clear()
+        await poll()
+        self.assertEqual(bot.store.state['old_workflows'], dict(projects=[str(self.project)], ids=[]))
+        # Another folder of the same repository lists the same workflows, and is new.
+        self.config['projects'].insert(0, dict(name='second', path=str(self.home)))
+        issue(7, 'completed')
+        await poll()
+        self.assertEqual(told(channel, 7), [False])
+        # A project that was away for a while starts anew.
+        self.config['projects'] = []
+        await poll()
+        issue(6, 'completed')
+        self.config['projects'] = [dict(name='demo', path=str(self.project))]
+        await poll()
+        self.assertEqual(told(channel, 6) + told(board, 6), [])
 
     async def test_a_stopped_queue_leaves_its_questions_to_the_card(self):
         bot = await self.begin()

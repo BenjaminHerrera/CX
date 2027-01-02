@@ -274,6 +274,8 @@ def update(home, image, place, show=print):
         package = unpack(download(version, digests, Path(folder)), Path(folder), version)
         with open(os.open(root / 'log', os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), 'wb', buffering=0) as log:
             install(home, image, place, package, log)
+        if b'Your own text for Codex stays' in (root / 'log').read_bytes():
+            show('Your own text for Codex in config.toml stays. Codex may not know what is new. To see what is missing, run: cx --doctor')
     change(home, tried={}, failed=None)
     return version
 

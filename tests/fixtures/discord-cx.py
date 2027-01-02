@@ -58,7 +58,8 @@ if arguments[:2] in (['sessions', 'menu-backend'], ['sessions', 'deletion-backen
         print(json.dumps(dict(conversations=[[request['agent'], request['id']]], workflows=[], labels={}, running=[], warnings=[], unsaved=[]))); sys.exit()
     if request['op'] == 'list':
         checked = request.get('checkAbsent', []) if os.path.exists(os.path.join(home, 'confirm-absent')) else []
-        print(json.dumps(dict(rows=rows(), absent=checked))); sys.exit()
+        starts = os.path.join(home, 'starts.json')  # Where compressed Codex conversations began
+        print(json.dumps(dict(rows=rows(), absent=checked, starts=json.load(open(starts)) if os.path.exists(starts) else None))); sys.exit()
     if request['op'] == 'messages':
         if os.path.exists(os.path.join(home, 'gone-' + request['id'])):
             print(json.dumps(dict(error='Session no longer exists; refresh the menu.'))); sys.exit(1)

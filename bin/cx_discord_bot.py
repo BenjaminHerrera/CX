@@ -66,6 +66,7 @@ MARK = dict(working='🟢', asking='🟡', open='🔵', closed='⚪', archived='
 DISCORD_EPOCH = 1420070400000
 IMAGES = {'image/png', 'image/jpeg', 'image/gif', 'image/webp'}
 AGENTS = dict(codex='Codex', claude='Claude')
+ENDED = 'completed', 'cancelled', 'failed'  # States of a workflow
 
 
 def sent_at(snowflake):
@@ -172,9 +173,19 @@ def unattended(agent, start):
     return source == 'exec' or isinstance(source, dict) and 'subagent' in source
 
 
-def native_worktrees(home, keys, roots):
-    """Read just the starting directory. A later cd says nothing about membership."""
+def native_worktrees(home, keys, roots, compressed):
+    """Read just the starting directory. A later cd says nothing about membership.
+
+    compressed: where Codex conversations without a terminal began. The history
+    helper reads those files, because Python here may not know their format.
+    """
     result, seen = {}, set()
+
+    def member(key, cwd):
+        path = Path(cwd)
+        if path.name == 'worktree' and UUID.fullmatch(path.parent.name) and path.parent.parent in roots:
+            result[key] = path.parent.name
+
     for agent, patterns in [('codex', ('sessions/*/*/*/*.jsonl', 'archived_sessions/*.jsonl')),
                             ('claude', ('projects/*/*.jsonl',))]:
         directory = home / 'history' / agent
@@ -214,10 +225,12 @@ def native_worktrees(home, keys, roots):
                                 break
                             start, cwd = record, record['cwd']
                         if isinstance(cwd, str) and unattended(agent, start):
-                            path = Path(cwd)
-                            if path.name == 'worktree' and UUID.fullmatch(path.parent.name) and path.parent.parent in roots:
-                                result[key] = path.parent.name
+                            member(key, cwd)
                         break
+    for identity, cwd in compressed.items():
+        key = 'codex', identity
+        if key in keys and key not in seen and isinstance(cwd, str):
+            member(key, cwd)
     return result
 
 
@@ -255,7 +268,7 @@ def stored_workflows(env_home, roots):
                     continue
 
 
-def workflow_membership(home, environment, stores, keys):
+def workflow_membership(home, environment, stores, keys, compressed):
     """Join exact participants and original worktrees to host-authorized project stores."""
     workflows, participants, recorded = {}, {}, set()
     contexts = {hashlib.sha256(os.fsencode(home) + b'\0' + os.fsencode(store)).hexdigest(): store
@@ -305,7 +318,7 @@ def workflow_membership(home, environment, stores, keys):
     # A finished workflow has recorded its participants. Anyone else in its folder
     # is a user. The folder counts while the workflow runs, because a new worker can
     # be missing for a moment, and after a cleanup, when the records are gone.
-    for key, wid in native_worktrees(home, keys - participants.keys(), roots).items():
+    for key, wid in native_worktrees(home, keys - participants.keys(), roots, compressed).items():
         if wid not in recorded or workflows[wid]['active']:
             participants[key] = wid
     for agent, identity in displayed_claims(home, keys):
@@ -542,6 +555,20 @@ def cut_question(words, limit, identity):
     return shown[:limit].rstrip('\\') + f'…\n-# The question is longer. Read all of it with `cx workflows status {identity}` on your computer.'
 
 
+def work_lines(secrets, work, workflows=(), scheduled=0):
+    """The list of what still runs in the background. work: pairs of a name and a start time."""
+    lines = []
+    for name, since in work[:5]:
+        name = text.escape(text.plain(redact(name or 'Background task', secrets), 90))
+        lines.append(f'• {name}' + (f' · started <t:{int(since)}:R>' if since else ''))
+    if len(work) > 5:
+        lines.append(f'• and {len(work) - 5} more')
+    lines += ['• 🤖 ' + text.escape(text.plain(redact(task, secrets), 90)) for task in workflows[:5]]
+    if scheduled:
+        lines.append(f'• ⏰ {scheduled} scheduled prompt' + ('s' if scheduled != 1 else ''))
+    return lines
+
+
 def workflow_words(item):
     """What a workflow does now, in words that need no knowledge of its states."""
     state, worker = item['state'], item.get('worker')
@@ -573,6 +600,7 @@ class Store:
         self.state.setdefault('channels', {})
         self.state.setdefault('threads', {})
         self.state.setdefault('workflows', {})
+        self.state.setdefault('old_workflows', dict(projects=[], ids=[]))  # Ended without a card: the projects that the bot has looked at, and what is no news there.
         self.state.setdefault('timers', {})  # 'CLI:conversation': timers. They outlive the channel.
 
     def load(self, name):
@@ -1762,16 +1790,7 @@ class Talk:
         driver, lines = self.driver, []
         if driver:
             self.context = driver.context or self.context
-            work = driver.work()
-            for name, since in work[:5]:
-                name = text.escape(text.plain(redact(name or 'Background task', self.bot.secrets), 90))
-                lines.append(f'• {name}' + (f' · started <t:{int(since)}:R>' if since else ''))
-            if len(work) > 5:
-                lines.append(f'• and {len(work) - 5} more')
-            if not self.started:
-                lines += ['• 🤖 ' + text.escape(text.plain(redact(task, self.bot.secrets), 90)) for task in driver.workflows[:5]]
-                if driver.scheduled:
-                    lines.append(f'• ⏰ {driver.scheduled} scheduled prompt' + ('s' if driver.scheduled != 1 else ''))
+            lines += work_lines(self.bot.secrets, driver.work(), *(() if self.started else (driver.workflows, driver.scheduled)))
             if lines:
                 lines.insert(0, '🔄 **Running in the background**' if self.started else '🔄 **Still running in the background**')
         record = self.record
@@ -2167,7 +2186,7 @@ class Bot:
                      if r.get('id') and self.allowed(r['project'])
                      and (not r.get('new') or time.time() - r.get('used', 0) >= 300)]
             try:
-                snapshot = await self._history_locked('list', includeInternal=True, checkAbsent=check)
+                snapshot = await self._history_locked('list', includeInternal=True, checkAbsent=check, compressedStarts=True)
                 found = snapshot.get('rows')
                 if not isinstance(found, list) or any(not isinstance(row, dict) or row.get('agent') not in AGENTS
                                                      or not UUID.fullmatch(str(row.get('id')))
@@ -2184,7 +2203,7 @@ class Bot:
                 self.retry_at = 0
                 return
             keys = {(item['agent'], item['id']) for item in found}
-            membership = await asyncio.to_thread(workflow_membership, self.data_home, self.environment, stores, keys)
+            membership = await asyncio.to_thread(workflow_membership, self.data_home, self.environment, stores, keys, snapshot.get('starts') or {})
         rows, reasons, unadded = [], collections.Counter(), collections.Counter()
         ran = launches(self.data_home / 'conversations')
         # Count ordinary conversations even in hidden projects. Visibility
@@ -2965,7 +2984,7 @@ class Bot:
                                      components=part.get('components', []), silent=not part.get('question'),
                                      receipt=part)
             if 'activity' in part:
-                record['computer'] = dict(message=posted['id'], at=part['activity'])
+                record['computer'] = dict(message=posted['id'], at=part['activity'], work=part.get('work', ''))
             queue.pop(0)
             if not queue:
                 record.pop('copies', None)
@@ -2975,22 +2994,24 @@ class Bot:
     def computer_words(at):
         return f'💻 **Open on your computer** · Last activity <t:{at}:R>' if at is not None else '💻 Computer session ended.'
 
-    async def computer_status(self, channel, record, at=None):
+    async def computer_status(self, channel, record, at=None, work=''):
+        """work: what runs in the background there, as far as it is known."""
         card = record.get('computer')
-        if (not card and at is None) or (card and card['at'] == at):
+        changed = card and card.get('work', '') != work
+        if (not card and at is None) or (card and card['at'] == at and not changed):
             return
-        if card and at is not None and time.time() - card.get('edited', 0) < 60:
+        if card and at is not None and not changed and time.time() - card.get('edited', 0) < 60:
             return
-        words = self.computer_words(at)
+        words = self.computer_words(at) + work
         if card:
             updated = await self.edit(channel, card['message'], words)
             if not updated or at is None:
                 record.pop('computer')
             else:
-                card.update(at=at, edited=time.time())
+                card.update(at=at, edited=time.time(), work=work)
             self.store.save()
         if at is not None and 'computer' not in record:
-            record['copies'] = [dict(content=words, activity=at)]
+            record['copies'] = [dict(content=words, activity=at, work=work)]
             await self.drain_computer(channel, record)
 
     async def follow(self, channel, record, owner, found):
@@ -3017,18 +3038,23 @@ class Bot:
                     record['tail'] = dict(stamp=page['stamp'], offset=page['offset'])
                 return
         await self.drain_computer(channel, record, page, live=True)
+        work = ''
+        if record['agent'] == 'claude':  # Codex reports this only to a session that is joined.
+            tasks, scheduled = await asyncio.to_thread(sessions.claude_work, self.data_home, found, record)
+            if lines := work_lines(self.secrets, [task[1:] for task in tasks], scheduled=scheduled):
+                work = '\n'.join(['', '🔄 **Running in the background**', *lines])
         if not page:
             if 'computer' in record and 'tail' in record:
                 # Flush a throttled update even if the file has gone quiet.
-                await self.computer_status(channel, record, int(record['tail']['stamp'][3] / 1e9))
+                await self.computer_status(channel, record, int(record['tail']['stamp'][3] / 1e9), work)
             elif owner == 'active' and 'computer' not in record:
                 opened = ConversationFile(self.data_home, record['agent'], record['id']).read().get('opened')
-                await self.computer_status(channel, record, int(opened or record['used']))
+                await self.computer_status(channel, record, int(opened or record['used']), work)
             return
         since = record.get('shown', record.get('used', 0))
-        await self.deliver_page(channel, record, page, since)
+        await self.deliver_page(channel, record, page, since, work=work)
 
-    async def deliver_page(self, channel, record, page, since=None, header=None):
+    async def deliver_page(self, channel, record, page, since=None, header=None, work=''):
         opening = header is not None
         if opening and record['agent'] == 'claude':
             await self.claude_questions(record, launches(self.data_home / 'conversations'), page)
@@ -3043,7 +3069,7 @@ class Bot:
             # status. A failed header or status must not strand older rows.
             copies.extend([header, dict(content=self.computer_words(int(changed)), activity=int(changed))])
         else:
-            await self.computer_status(channel, record, int(changed))
+            await self.computer_status(channel, record, int(changed), work)
         seen = record.setdefault('mirrored', [])
         known = {key[0] for key in seen + record.get('checkpoint', [])}
         notified = record.setdefault('notified', [])
@@ -3929,7 +3955,8 @@ class Bot:
                 if talk.joined:
                     await driver.verify()
                 try:
-                    settings = await driver.model_settings()
+                    # Each look into an open Claude Code session leaves lines in the terminal.
+                    settings = value and driver.known_settings or await driver.model_settings()
                     page = 0
                     confirmed = False
                     if value:
@@ -4197,6 +4224,7 @@ class Bot:
                         if card and card.get('message'):
                             await self.delete_receipt_target(f"/channels/{card['channel']}/messages/{card['message']}")
                         cards.pop(identity, None)
+                        self.store.state['old_workflows']['ids'].append(identity)  # A list from before the deletion can still name it.
                         self.store.save()
                     elif kind in AGENTS:
                         if (kind, identity) in keys:
@@ -4810,27 +4838,36 @@ class Bot:
 
     async def poll_workflows(self):
         """One card per workflow. It is edited in place and notifies at the end."""
-        items = []
-        for project in self.projects():
-            code, output, _ = await self.run('workflows', 'list', project['path'], '--json', timeout=60)
+        items, paths, read = [], [project['path'] for project in self.projects()], []
+        for path in paths:
+            code, output, _ = await self.run('workflows', 'list', path, '--json', timeout=60)
             if not code:
                 with contextlib.suppress(ValueError):
                     value = json.loads(output)
                     found = value.get('workflows', []) if isinstance(value, dict) else value
-                    items += [dict(item, path=project['path']) for item in found if isinstance(item, dict) and item.get('id')]
+                    items += [dict(item, path=path) for item in found if isinstance(item, dict) and item.get('id')]
+                    read.append(path)
         self.workflows = items
         looked_after, saved = await asyncio.to_thread(self.supervised), await asyncio.to_thread(self.saved_answers)
-        cards = self.store.state['workflows']
+        cards, old = self.store.state['workflows'], self.store.state['old_workflows']
+        # A short issue can start and end between two looks. What ended before the first look at its project is no news.
+        fresh = {item['id'] for item in items if item['path'] in old['projects'] and recent(item.get('updated') or '')}  # Two projects can list the same one.
+        old['ids'] += [item['id'] for item in items if item.get('state') in ENDED and item['id'] not in cards and item['id'] not in old['ids'] and item['id'] not in fresh]
+        old['projects'] = [path for path in paths if path in read or path in old['projects']]
+        if len(read) == len(paths):
+            listed = {item['id'] for item in items}
+            old['ids'] = [identity for identity in old['ids'] if identity in listed]
         for item in items:
-            queue = item['id'] if item['id'] in looked_after else item.get('batch')
-            item['supervised'] = queue in looked_after
-            item['asker'] = looked_after.get(queue)
+            queue = looked_after.get(item['id']) or looked_after.get(item.get('batch')) or {}
+            finished = item.get('state') in ENDED
+            item['supervised'] = bool(queue.get('active'))
+            item['asker'] = queue.get('session') if item['supervised'] or finished else None  # The last issue can end together with its queue.
             item['waitsFor'] = saved.get((item['id'], (item.get('question') or {}).get('id')))
             card = cards.get(item['id'])
             if card is None:
                 # An old question that nobody answered is no news after an update.
-                if (not item.get('running') and item.get('state') != 'interrupted' and not item.get('nextCommand')
-                        and not (item.get('question') and recent(item.get('updated')))):
+                news = item['id'] not in old['ids'] if finished else item.get('question') and recent(item.get('updated'))
+                if not news and not item.get('running') and item.get('state') != 'interrupted' and not item.get('nextCommand'):
                     continue
                 card = cards[item['id']] = dict(channel=None, message=None)
             if card.get('ended') and not item.get('running'):
@@ -4841,9 +4878,10 @@ class Bot:
         self.store.save()
 
     def supervised(self):
-        """The batches and workflows of active queues. Their supervisor answers, recovers, and asks the owner only if it has to."""
+        """The queues, by their batches and workflows. The supervisor of an active one answers, recovers, and asks the owner only if it has to."""
         with contextlib.suppress(supervisor.Problem, OSError):
-            return {identity: record.get('session') for record in supervisor.Store(self.data_home).queues().values() if record and record.get('active') for identity in (record['id'], *(record.get('workflows') or []))}
+            records = sorted(filter(None, supervisor.Store(self.data_home).queues().values()), key=lambda record: bool(record.get('active')))
+            return {identity: record for record in records for identity in (record['id'], *(record.get('workflows') or []))}
         return {}
 
     def saved_answers(self):
@@ -4882,7 +4920,7 @@ class Bot:
 
     async def draw_workflow(self, item, card):
         state = item['state']
-        finished = state in ('completed', 'cancelled', 'failed')
+        finished = state in ENDED
         # Between an answer and the next step, the saved state is "paused" for a moment, or until the batch has a place.
         answered = item.get('queued') or item.get('revised') or state == 'paused' and time.time() - card.get('answered', 0) < 120
         stuck = not item.get('queued') and bool(item.get('nextCommand')) or not answered and state in ('interrupted', 'needs-recovery', 'blocked', 'waiting-for-user', 'paused', 'stale')
@@ -5082,7 +5120,7 @@ class Bot:
     async def tell_update(self):
         """Once after each update, and once after one that failed without anybody at the computer."""
         before, state, asked = self.store.state.get('version'), cx_update.settings(self.data_home), self.store.state.get('update_asked')
-        failed = state.get('failed') or {}
+        failed, request = state.get('failed') or {}, asked
         words, saved = None, dict(update_asked=None)
         if self.version and before != self.version:
             if before and self.store.state.get('update_told') != self.version:
@@ -5099,6 +5137,8 @@ class Bot:
                      + text.escape(text.plain(redact(str(failed.get('reason')), self.secrets), 400))
                      + ('\nTo try it again, send `/update`.' if failed.get('last') or failed.get('asked') else '\nIt tries again tomorrow.'))
             saved['update_failed'] = failed['at']
+            if asked and not (failed.get('asked') and failed['at'] >= asked['at']):  # Another update than the one that somebody waits for now
+                saved['update_asked'], asked = asked, None
         elif asked and time.time() - asked['at'] > UPDATE_STARTS and not await asyncio.to_thread(cx_update.busy):
             # It notes each failure, so somebody stopped it, or the computer restarted.
             words = f'⚠️ **The installation of CX {asked["version"]} was interrupted.** The old version stays in use. To try it again, send `/update`.'
@@ -5106,6 +5146,8 @@ class Bot:
             return
         if words and not await self.announce((asked or {}).get('channel'), words):
             return  # The next look tries it again.
+        if self.store.state.get('update_asked') is not request:  # Somebody asked while this was posted.
+            saved.pop('update_asked')
         self.store.state.update(saved)
         self.store.save()
 

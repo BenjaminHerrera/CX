@@ -54,6 +54,23 @@ def claude_display(home, item):
         return
 
 
+def reported_work(value):
+    """Background tasks as (ID, name, start), and the number of scheduled prompts, as the hooks last reported them."""
+    value = value if isinstance(value, dict) else {}
+    tasks = [tuple(task) for task in value.get('background') or [] if isinstance(task, list) and len(task) == 3
+             and isinstance(task[0], str) and isinstance(task[1], str) and isinstance(task[2], (int, float))]
+    return tasks, value['scheduled'] if isinstance(value.get('scheduled'), int) else 0
+
+
+def claude_work(home, found, record):
+    """What an open Claude Code session left running after its last reply. Its hooks keep that, also if nobody has joined."""
+    for item in found:
+        if item['running'] and item['agent'] == 'claude' and item['project'] == record['project'] and claude_display(home, item) == record['id']:
+            with contextlib.suppress(OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+                return reported_work(plugin.read_state(home / 'conversations' / f"questions-{item['pid']}-{item['started']}").get('work'))
+    return [], 0
+
+
 async def displays(running, home):
     marked = [item for item in running if item.get('join')]
     current = await asyncio.gather(*(asyncio.to_thread(displayed, container_name(item)) if item['agent'] == 'codex'
@@ -266,6 +283,7 @@ class OpenClaude(Joined, ClaudeDriver):
         self.words = []
         self.window, self.trailing = None, False
         self.mine, self.told = mine, False
+        self.levels = {}  # By model, as /effort has shown them in this terminal
         self.owner = uuid.uuid4().hex
         self.turn = self.client = self.pending = None
         self.queue = collections.deque()
@@ -392,10 +410,8 @@ class OpenClaude(Joined, ClaudeDriver):
         """What the hooks last reported. A terminal of an older version reports nothing."""
         if not isinstance(value, dict):
             return
-        tasks = [task for task in value.get('background') or [] if isinstance(task, list) and len(task) == 3
-                 and isinstance(task[0], str) and isinstance(task[1], str) and isinstance(task[2], (int, float))]
+        tasks, self.scheduled = reported_work(value)
         self.running, self.began = [(key, name) for key, name, _ in tasks], {key: since for key, _, since in tasks}
-        self.scheduled = value['scheduled'] if isinstance(value.get('scheduled'), int) else 0
         self.window = value['window'] if isinstance(value.get('window'), int) else self.window
         if self.context:
             self.context = self.context[0], self.window
@@ -593,10 +609,10 @@ class OpenClaude(Joined, ClaudeDriver):
         self._check(state)
         if state['turn'] or state['asks'] or self.path.exists():
             raise DriverError(refusal)
-        client = str(uuid.uuid4())
-        self._write(self.path, client=client, picker=target, text='', images=[])
+        client, self.known_settings = str(uuid.uuid4()), None
+        self._write(self.path, client=client, picker=target, levels=self.levels, text='', images=[])
         try:
-            deadline = time.monotonic() + terminal.DELIVERY_TIMEOUT + 3
+            deadline = time.monotonic() + terminal.SETTLE + terminal.DELIVERY_TIMEOUT + 3  # It can first wait for typed text.
             while self.alive and time.monotonic() < deadline:
                 await asyncio.sleep(.1)
                 state = plugin.read_state(self.root)
@@ -607,6 +623,8 @@ class OpenClaude(Joined, ClaudeDriver):
                         break
                     if response.get('dismissed'):
                         raise DriverError('CX cancelled an unexpected Claude question, so nothing changed.')
+                    if response.get('changed'):
+                        raise DriverError('Settings changed. Reopen /model for the latest choices.')
                     if 'result' not in response:
                         raise DriverError(refusal)
                     result = response['result']
@@ -619,7 +637,9 @@ class OpenClaude(Joined, ClaudeDriver):
                         break
                     self.switch_warning = result.get('switch_warning', False)
                     self.displayed_models, self.selected, self.level = result['models'], model, effort
-                    return choices, model, effort
+                    self.levels[model] = result['levels']
+                    self.known_settings = choices, model, effort
+                    return self.known_settings
             if self._withdraw(self.path) == client or not target:
                 raise DriverError(refusal)
             raise DriverError('Claude did not confirm the change, so check /model on the computer.')

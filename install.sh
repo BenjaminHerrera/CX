@@ -136,7 +136,7 @@ elif [[ -f "$config" ]] && ! cmp -s -- "$config" "$new_config" && [[ "$(guide_te
         rm -f -- "$staging/guide"
         printf 'Updated the text for Codex in %s and kept your settings. The previous file is in %s\n' "$config" "$config.previous"
     elif ! guide_is_complete; then
-        printf '\nYour own text for Codex stays in %s\nCodex sessions without SSH do not learn what is new in this version, for example how to send files to Discord.\nCopy what is missing from %s\n\n' "$config" "$new_config"
+        printf '\nYour own text for Codex stays in %s\nCodex sessions without SSH do not learn what is new in this version, for example how to send files to Discord.\ncx --doctor names the paragraphs that are missing, and the line where they belong.\n\n' "$config"
     fi
 fi
 printf '%s\n%s\n%s\n' "$(cat "$install_root/config/.shipped" 2>/dev/null || true)" "$(sum_of <"$new_config")" "$(guide_text "$new_config" | sum_of)" |

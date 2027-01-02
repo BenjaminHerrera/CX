@@ -164,10 +164,10 @@ From an earlier version:
 - **Codex gets the current guide now.** Some installations still had the text of an old
   version, and Codex did not know that it can send files to Discord or hand a board to a queue.
   The installer updates every text that CX ever shipped, keeps your settings around it and saves
-  the old file as `config.toml.previous`. If you wrote your own text, it stays. The installer
-  then says so, and `cx --doctor` shows a note. In this case, copy what is missing from
-  `container/cx-guidance.txt` to your `developer_instructions`. SSH sessions and Claude Code get
-  everything without this step. Open your Codex sessions again.
+  the old file as `config.toml.previous`. If you wrote your own text, it stays, and the installer
+  says so. `cx --doctor` then names the paragraphs of `container/cx-guidance.txt` that are missing
+  in your `developer_instructions`, and the line where they belong. Copy the ones that you want.
+  SSH sessions and Claude Code get everything without this step. Open your Codex sessions again.
 - **An issue with an open pull request is not started again.** Until now, CX could open a
   second one. It now names the first one, and `--continue-drafts`
   [continues it](WORKFLOWS.md#existing-pull-requests).

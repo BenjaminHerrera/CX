@@ -214,6 +214,7 @@ bot restarts and switches between devices. Account defaults stay the same.
 An open Codex terminal can share changes during a reply. In an open Claude
 Code terminal, wait for the reply to finish and close any dialogs first.
 CX uses the terminal's session-only pickers, so you may see fewer models.
+Each picker leaves a line in the terminal, so CX opens as few as it can.
 It temporarily stashes a draft while using the pickers. If Claude asks to
 reread the conversation for the selected model, CX confirms the switch and
 warns you that the next reply will take longer and use more tokens. CX cancels
@@ -268,9 +269,10 @@ the channel lists what still runs:
 
 There is one note at most. It moves instead of repeating, and the *Working* message shows
 the same during a reply. The note appears after the first reply in a phone-only
-conversation or when a session is joined. It goes away when CX leaves the session, because
-nobody reports the tasks then. If you stop a task of an open Claude Code session on the
-computer, the note changes with the next reply.
+conversation or when a session is joined. It goes away when CX leaves the session. While the
+channel only follows an open Claude Code session, the message **Open on your computer** lists
+the tasks. Codex reports them only to a session that is joined. If you stop a task of an open
+Claude Code session on the computer, the list changes with the next reply.
 Terminals that you opened before the update to 2.6.3 show no background work.
 
 <a id="timers"></a>
@@ -332,7 +334,7 @@ stay there. A **Joined** message offers
 For Claude Code, CX puts your draft aside before pasting and submitting your
 message. Claude restores the draft automatically. A grey prompt suggestion
 in an empty input is replaced by the message. If you have already stashed
-a draft, leave the input empty. With both a stash and a second draft, Discord
+a draft, leave the input empty. Spaces do not matter. With both a stash and a second draft, Discord
 explains the delay and waits. Close any open dialog to continue. Send ordinary
 text or images. CX rejects commands such as `/clear`, `!pwd` and `exit`.
 
