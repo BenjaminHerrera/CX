@@ -5,7 +5,8 @@
 What was tested when a feature was built, by version. These records are not kept
 up to date. Current checks are in [Maintenance](MAINTAINING.md).
 Older records: [CX-2](CX2-VALIDATION.md), [CX-7](CX7-VALIDATION.md),
-[CX-25](CX25-VALIDATION.md) and the [v2 integration](V2.md).
+[CX-25](https://github.com/BenjaminHerrera/CX/blob/v2.12.0/docs/CX25-VALIDATION.md) (kept in 2.12.0) and the
+[v2 integration](V2.md).
 
 ## CX-18 GitHub CLI Validation
 
@@ -184,9 +185,10 @@ conversations to reproduce it when upgrading or testing another host.
    discovery errors, and the exact implementation SHA alongside the results.
 
 
-## CX-25 Preview
+## CX-25 Issue Workflows
 
-See the [versioned validation record](CX25-VALIDATION.md) for the partial local runtime, native loopback evidence and remaining full-issue gates. Both archives must include `container/cx-workflow`, its skill and the workflow suites. Optional parent delivery adds `workflow-parent.cjs` fake crash/transport checks and `CX_NATIVE_WORKFLOW=1 node tests/workflow-parent-native.cjs` for a disposable actual Codex parent receipt. Queue submission and UI notice reads do not count as receipt. This preview does not satisfy live subscription, host lifecycle or full GitHub merge acceptance.
+Issue workflows were merged in PR #26 and released in 2.4.0. The [full record](https://github.com/BenjaminHerrera/CX/blob/v2.12.0/docs/CX25-VALIDATION.md) of that time
+is kept in 2.12.0. What follows was tested for the delivery to a parent conversation.
 
 Current-owner binding additionally uses `tests/workflow-parent-current.cjs`;
 the opt-in native parent suite includes actual native owner-tool public CLI

@@ -17,7 +17,6 @@ const pages=[
   ['CX on Your Phone','docs/DISCORD.md','User Guides'],
   ['Watch for Changes','docs/WATCH.md','User Guides'],
   ['Issue Workflows','docs/WORKFLOWS.md','User Guides'],
-  ['CX25 Validation','docs/CX25-VALIDATION.md','Integration Records'],
   ['Slurm Setup','docs/SLURM.md','User Guides'],
   ['Import Native Sessions','docs/IMPORTING.md','User Guides'],
   ['Upgrade and Back Up','docs/UPGRADING.md','User Guides'],

@@ -22,7 +22,7 @@ files=(
     docs/assets/banner.svg docs/assets/sessions.svg docs/assets/workflows.svg docs/assets/discord.svg docs/assets/discord-avatar.svg docs/assets/discord-avatar.png docs/assets/discord-banner.svg docs/assets/discord-banner.png docs/README.md docs/DEVELOPMENT.md docs/GITHUB.md docs/V2.md
     docs/GETTING-STARTED.md docs/SESSIONS.md docs/WORKSPACES.md docs/SSH.md
     docs/SLURM.md docs/IMPORTING.md docs/UPGRADING.md docs/TROUBLESHOOTING.md
-    docs/WATCH.md docs/WORKFLOWS.md docs/WORKFLOWS-REFERENCE.md docs/VALIDATION.md docs/CX25-VALIDATION.md
+    docs/WATCH.md docs/WORKFLOWS.md docs/WORKFLOWS-REFERENCE.md docs/VALIDATION.md
     scripts/docs.mjs scripts/offline-checks.sh scripts/verify-github-reads.sh scripts/verify-native.sh tests/preset-gh.cjs
     .github/ISSUE_TEMPLATE/bug_report.yml .github/ISSUE_TEMPLATE/feature_request.yml
     .github/ISSUE_TEMPLATE/question.yml .github/ISSUE_TEMPLATE/config.yml
