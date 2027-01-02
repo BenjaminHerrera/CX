@@ -634,6 +634,7 @@ function reviseState(state,brief) {
   // Whoever changes the tier in a brief means this issue, whatever the queue has.
   if ((brief.limits?.tier || 'standard') !== (state.brief.limits?.tier || 'standard')) takeTier(state, brief.limits?.tier || 'standard');
   if (brief.limits?.correctionRounds !== state.brief.limits?.correctionRounds) delete state.rounds;
+  if (canonical(brief.limits) !== canonical(state.brief.limits)) noteLongestStep(state, brief);
   delete state.refusals;  // Other words, or a decision of the owner
   const revisions=path.join(location(state.id),'revisions');privateDir(revisions);atomic(path.join(revisions,String(state.revision)+'.json'),{revision:state.revision,brief:state.brief,acceptance:state.accepted||null,at:state.updated});
   if (state.runLimitPause) { delete state.runLimitPause; delete state.error; }
@@ -2765,12 +2766,15 @@ function correctionLimit(state, tier = tierOf(state), rounds = state.rounds) {
   if (plan && own === plan.maxRounds && plan.sources?.maxRounds === 'preset' && own === TIERS[state.brief.limits?.tier || 'standard'].correctionRounds) return TIERS[tier].correctionRounds;
   return own ?? plan?.maxRounds ?? (state.tier || state.brief.limits?.tier ? TIERS[tier].correctionRounds : 3);
 }
+// The computer proves with this how long a step can have created conversations, also after the limits went down.
+function noteLongestStep(state, brief, tier = state.tier) {
+  state.longestStep = Math.max(state.longestStep || 0, ...['actionSeconds','reviewSeconds'].flatMap(key => [allowed(state,key), limitOf(brief,key,tier)]));
+}
 // Another tier for an issue that works. Its approvals and passed checks stay, because nothing about the work has changed.
 function takeTier(state, tier) {
   if (!tier || tier === tierOf(state)) return false;
   journal(state,'limits-changed',{tier, before:tierOf(state)});
-  // The computer proves with this how long a step can have created conversations, also after the limits went down.
-  state.longestStep = Math.max(state.longestStep || 0, ...['actionSeconds','reviewSeconds'].flatMap(key => [allowed(state,key), limitOf(state.brief,key,tier)]));
+  noteLongestStep(state, state.brief, tier);
   // A correction that was decided before still counts as allowed. A lower limit only ends what comes after it.
   if (state.dispatch) state.dispatch.limit = Math.max(state.dispatch.limit || 0, correctionLimit(state));
   state.tier = tier;

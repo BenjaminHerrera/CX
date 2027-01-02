@@ -1833,6 +1833,10 @@ await test('another tier keeps approvals and continues only what stopped at a li
  assert.equal(takeTier(working,'standard'),false);assert.equal(takeTier(working,undefined),false);assert.equal(takeTier(working,'extended'),true);
  assert.deepEqual([working.tier,working.revision,working.accepted,working.checkPasses.length,working.longestStep],['extended',4,{head},1,7200]);
  takeTier(working,'marathon');takeTier(working,'standard');assert.equal(working.longestStep,14400);
+ // The same for a brief with less time. Without other limits, nothing is noted.
+ const shorter=make({actionSeconds:3000},{status:'paused'}),shorten=limits=>workflow.reviseState(shorter,{...structuredClone(shorter.brief),limits:{...shorter.brief.limits,...limits}});
+ shorten({actionSeconds:3000});assert.equal(shorter.longestStep,undefined);
+ shorten({actionSeconds:600});shorten({actionSeconds:900});assert.equal(shorter.longestStep,3000);
  // Only a limit is lifted, never a question. The words alone are not enough either.
  const blocked=(error,values={},limits={correctionRounds:10})=>make(limits,{status:'blocked',error,preset:plan(10,'preset'),corrections:0,...values});
  for(const [state,extended,marathon] of [
