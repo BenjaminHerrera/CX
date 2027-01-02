@@ -1253,7 +1253,7 @@ jobs:
  assert.deepEqual(failedRequired({},checks),{failures:[],novel:false},'No worker can correct a skipped job');
  assert.equal(await f.approve(),false);
  assert.deepEqual([f.world.draft,f.world.merged,f.state.github.review],[false,false,null]);
- assert.match(f.state.waitReason,/^check ci \(GitHub skipped it\. If it does not start by itself, close pull request #7 on GitHub and open it again\)/);
+ assert.equal(f.state.waitReason,'Checks that start now that the PR is ready: ci, test (22)');
  // Nothing has started yet. Ready alone is no result.
  checks=await read(f);
  assert.deepEqual([checks.successful,checks.afterDraft,checks.missing.length>0],[false,undefined,true]);
@@ -1364,6 +1364,35 @@ await test('jobs that start when a draft is marked ready are seen before the mer
  const off=await make();off.world.workflows=[{path:lintFile,state:'disabled_manually'}];
  assert(await finish(off));assert(off.world.merged);
 });
+await test('CX also waits for these jobs if the owner has marked the draft ready',async()=>{
+ let time=Date.parse('2026-01-01T00:00:00Z');
+ const make=async draft=>{
+  const f=fixture({options:{now:()=>time}});
+  f.state.preset={plan:{draftWorkflows:require('../container/cx-workflow-issue.cjs').draftWorkflows([[lintFile,'on:\n  pull_request:\n    types: [opened, ready_for_review]\njobs:\n  lint: {}']],'main')}};
+  f.state.brief.github.requiredChecks=['ci'];
+  Object.assign(f.world,{draft,requiredApp:15368,runs:[workflowRun(50,ciFile,{ci:'success'}),workflowRun(51,lintFile,{lint:'success'})]});
+  await f.backend.reconcile(f.state);f.consume();
+  return f;
+ };
+ const finish=f=>f.backend.finish(f.state,{role:'coordinator'});
+ // Right before the approval, and again after the draft came back.
+ const f=await make(true);
+ for(let n=0;n<2;n++){
+  time+=600000;
+  if(n){f.world.draft=true;await f.backend.reconcile(f.state);f.consume();}
+  f.world.draft=false;
+  assert.equal(await f.approve(),false);assert(!f.world.merged);
+  assert.equal(f.state.waitReason,'Jobs that start now that the PR is ready: '+lintFile);
+  time+=119000;assert.equal(await finish(f),false);assert(!f.world.merged);
+ }
+ f.world.runs.push(workflowRun(60,lintFile,{lint:'failure'}));
+ await finish(f);f.consume();assert.equal(await f.approve(),false);assert(!f.world.merged);
+ f.world.runs.splice(-1,1,workflowRun(60,lintFile,{lint:'success'}));
+ await f.backend.reconcile(f.state);f.consume();assert(await f.approve());assert(f.world.merged);
+ assert(!f.world.requests.some(row=>row.url==='graphql'));
+ // It never was a draft, and its first run is there.
+ const open=await make(false);assert(await open.approve());assert(open.world.merged);
+});
 await test('a required check that starts only when the draft is ready does not hold the draft',async()=>{
  const f=fixture();
  f.state.preset={plan:{draftWorkflows:require('../container/cx-workflow-issue.cjs').draftWorkflows([[ciFile,'on:\n  pull_request:\n    types: [ready_for_review]\njobs:\n  ci: {}']],'main')}};
@@ -1371,7 +1400,7 @@ await test('a required check that starts only when the draft is ready does not h
  Object.assign(f.world,{draft:true,requiredApp:15368,runs:[workflowRun(51,lintFile,{lint:'success'})]});
  assert.deepEqual((await f.backend.reconcile(f.state)).checks.afterDraft,['ci']);f.consume();
  assert.equal(await f.approve(),false);
- assert.deepEqual([f.world.draft,f.world.merged],[false,false]);assert.match(f.state.waitReason,/^check ci$/);
+ assert.deepEqual([f.world.draft,f.world.merged],[false,false]);assert.equal(f.state.waitReason,'Checks that start now that the PR is ready: ci');
  f.world.runs.push(workflowRun(60,ciFile,{ci:'success'}));
  await f.backend.reconcile(f.state);f.consume();
  assert(await f.approve());assert(f.world.merged);

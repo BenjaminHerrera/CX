@@ -662,6 +662,11 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       throw Error('Invalid GitHub base branch identity');
     return branch;
   }
+  // Since when it is no draft, for which commit, and the last run before that
+  function noteReady(state,head) {
+    const g=state.github;
+    if(draftWorkflows(state).length) g.ready={head,at:new Date(now()).toISOString(),seen:g.snapshot?.draft&&g.snapshot.checks?.lastRun||0};
+  }
   async function reconcile(state){
     const g=initialize(state),push=g.writes.at(-1);
     let pr,head;
@@ -689,6 +694,8 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const snapshot={head,title:pr?.title||null,body:pr?redact(pr.body||''):null,pr:g.pr,url:pr?.html_url||null,base:branch?.commit.sha||null,draft:pr?.draft??null,merged:!!pr?.merged,mergeCommit:pr?.merge_commit_sha||null,state:pr?.state||null,mergeable:pr?.mergeable_state||null,nodeId:pr?.node_id||null,checks:evidence,feedbackGeneration};
     if (snapshot.mergeable !== 'behind' || snapshot.base !== g.snapshot?.base || snapshot.head !== g.snapshot?.head)
       delete g.behindReads;
+    if(pr?.draft) delete g.ready;
+    else if(pr?.state==='open' && !g.ready) noteReady(state,head);  // The owner can mark it ready as well.
     // Older consumers persisted a wait for pull.base.sha to change.
     delete g.staleBase;
     const fingerprint=fingerprintOf(snapshot);
@@ -1015,14 +1022,13 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     g.review={head:decision.head,revision:state.revision,coordinator:state.coordinator,fingerprint:g.fingerprint,contentHash:digest([g.snapshot.title,g.snapshot.body]),checkGeneration:g.snapshot.checks.generation,required:g.snapshot.checks.required,feedbackGeneration:g.snapshot.feedbackGeneration,completeIssue:decision.completeIssue===true,at:new Date().toISOString()};state.accepted={...state.accepted,github:g.review};save(state);
     if(!state.brief.actions.includes('merge')){state.status='completed';save(state);return true;}
     if(g.snapshot.draft){
-      const seen=g.snapshot.checks.lastRun||0;
-      await write(state,'ready',{head:decision.head,seen},()=>api('POST','graphql',{query:'mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{id isDraft}}}',variables:{id:g.snapshot.nodeId}}));
+      await write(state,'ready',{head:decision.head},()=>api('POST','graphql',{query:'mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{id isDraft}}}',variables:{id:g.snapshot.nodeId}}));
+      noteReady(state,decision.head);
       // Readiness can enqueue work after the mutation returns. Give those
       // events a refresh cycle before considering a conditional run absent.
       if(readyFirst){
         state.accepted=g.review=null;state.next='review';
-        g.snapshot.draft=false;
-        waitFor(state,pendingRequirements(state));
+        waitFor(state,'Checks that start now that the PR is ready: '+g.snapshot.checks.afterDraft.join(', '));
         save(state);
         return false;
       }
@@ -1036,10 +1042,9 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
   }
   // Files of workflows that start when a draft is marked ready, and whose run has not appeared yet.
   async function lateWorkflows(state) {
-    const g=state.github,{draftRuns=[]}=g.snapshot.checks;
-    const ready=g.writes.findLast(row=>row.kind==='ready'&&row.outcome==='confirmed'&&row.payload.head===g.snapshot.head);
-    if(!ready || now()-Date.parse(ready.confirmedAt)>=READY_WAIT) return [];
-    const files=draftWorkflows(state).filter(row=>row.ready&&!draftRuns.some(run=>run.file===row.file&&run.id>(ready.payload.seen||0))).map(row=>row.file);
+    const g=state.github,{head,checks:{draftRuns=[]}}=g.snapshot,{ready}=g;
+    if(ready?.head!==head || now()-Date.parse(ready.at)>=READY_WAIT) return [];
+    const files=draftWorkflows(state).filter(row=>row.ready&&!draftRuns.some(run=>run.file===row.file&&run.id>ready.seen)).map(row=>row.file);
     if(!files.length) return files;
     const off=await switchedOff(base(state));
     return files.filter(file=>!off.has(file));
