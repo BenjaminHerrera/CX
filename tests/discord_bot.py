@@ -2272,12 +2272,12 @@ class ClaudeTerminal:
         rows = [row for line in text.split('\n') for row in textwrap.wrap(line, 77, break_on_hyphens=False) or ['']]
         above = max(0, len(rows)-6)
         rows = ['❯\xa0' + rows[0], *('  ' + row for row in rows[1:])][above:]
-        x = 2 if self.at_start or not self.draft else 2 + sum(max(0, screen.wcwidth(c)) for c in rows[-1][2:])
+        x = 2 if self.at_start or not self.draft else 2 + sum(max(0, screen.wcwidth(c)) for c in rows[-1][2:]) + len(self.draft) - len(self.draft.rstrip(' '))
         lines = ['', '● high · /effort' + (' · draft stashed' if self.stashed else ''),
                  (f'─── ↑ {above} more ' if above else '').ljust(80-len(self.label), '─') + self.label,
                  *(row if self.draft else row[:2]+f'\x1b[{self.grey}m'+row[2:]+'\x1b[m' for row in rows),
                  '─'*80, '  ⏵⏵ auto mode on (shift+tab to cycle)']
-        y = 4 if x == 2 else 3+len(rows)
+        y = 4 if self.at_start or not self.draft else 3+len(rows)
         if self.dialog:
             lines, y = ['', '─'*80, 'Confirm?', '  ❯ No', 'enter to confirm · esc to cancel'], 4
         view = screen.Pane(80, 24, lambda data: None)
@@ -2471,6 +2471,7 @@ class Handover(Case):
         for draft, stash, text in [('keep me', '', long), (long, '', 'short'), ('', 'mine', 'after your stash'),
                                    ('', '', 'Thanks ❤️ 👍🏽 go on ⚠️ 🇩🇪 1️⃣'), ('', '', '❤️'),
                                    ('', '', 'above\n' + '─'*20 + '\nbelow'), ('', '', 'Grüße, naïve 日本語 नमस्ते'), ('\n', '', 'after a blank line'),
+                                   ('   ', 'mine', 'after spaces'), ('  ', '', 'after spaces alone'), ('\n ', 'mine', 'after both'),
                                    ('', '', 'one\ntwo\n\n```\ncode\n```'), ('keep me', '', long*2)]:
             with self.subTest(text=text[:20], draft=draft[:20]):
                 term.draft, term.stashed, term.hint = draft, stash, 'Run the tests'
@@ -2478,11 +2479,11 @@ class Handover(Case):
                 for _ in range(4):
                     term.tick()
                 self.assertEqual([prompt.strip() for prompt in term.prompts[-1:]], [text])
-                self.assertEqual((term.draft.strip(), term.stashed), ((draft or stash).strip(), ''))
+                self.assertEqual((term.draft.strip(), term.stashed), (draft.strip() or stash, ''))
                 await self.until(lambda: self.talk.driver.client, 4)  # Recognized as the message from Discord
                 term.hook('Stop')
                 await self.quiet(self.bot, self.channel)
-        self.assertEqual(term.writes.count(b'\r'), 10)
+        self.assertEqual(term.writes.count(b'\r'), 13)
         self.assertNotIn('pasted_content', str(self.discord.texts(self.channel)))
 
     async def test_open_claude_image_after_a_blank_line(self):
@@ -3855,17 +3856,21 @@ class Handover(Case):
         term.dialog = True
         self.assertIn('computer', (await select())['content'])
         term.dialog = False
+        for left in ('  ', '\n'):  # Behind them, /model would be text.
+            self.assertIn('computer', (await self.picker_card(term, left=left))['content'])
+        term.draft = 'unfinished'
         term.hook('UserPromptSubmit', prompt='active')
         self.assertIn('computer', (await select())['content'])
         self.assertEqual(len(term.writes), writes)
         self.assertEqual(term.writes.count(b's'), 5)
 
-    async def picker_card(self, term, *args):
+    async def picker_card(self, term, *args, left='unfinished'):
+        term.draft = left
         job = asyncio.create_task(self.model_card(self.channel, *args))
         while not job.done():
             term.tick()
             await asyncio.sleep(.01)
-        self.assertEqual((term.draft, term.stashed, term.picker), ('unfinished', '', ''))
+        self.assertEqual((term.draft, term.stashed, term.picker), (left, '', ''))
         return await job
 
     async def test_model_terminal_unknown_rows(self):

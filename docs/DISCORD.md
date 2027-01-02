@@ -332,7 +332,7 @@ stay there. A **Joined** message offers
 For Claude Code, CX puts your draft aside before pasting and submitting your
 message. Claude restores the draft automatically. A grey prompt suggestion
 in an empty input is replaced by the message. If you have already stashed
-a draft, leave the input empty. With both a stash and a second draft, Discord
+a draft, leave the input empty. Spaces do not matter. With both a stash and a second draft, Discord
 explains the delay and waits. Close any open dialog to continue. Send ordinary
 text or images. CX rejects commands such as `/clear`, `!pwd` and `exit`.
 

@@ -81,9 +81,7 @@ def composer(screen):
         if rest and all(cell.dim or cell.fg in GREY for cell in rest):
             draft = ''
     if not draft.strip():
-        draft = ''  # A left-over blank line is no draft.
-    if not draft and screen.cursor.x != 2:
-        return
+        draft = ''  # Left-over spaces and blank lines are no draft. A message goes behind them.
     return draft, 'draft stashed' in ' '.join(lines[max(0, top-2):top]).lower(), bottom-top-1+hidden, hidden
 
 
@@ -344,9 +342,11 @@ class Delivery:
         frame = None if bridge.menu.opened or bridge.help.opened else composer(screen)
         self.picker = None
         if 'picker' in request:
-            if not frame or frame[1] or (frame[0] and screen.cursor.x == 2):
+            first = screen.cursor.x == 2 and screen.display[screen.cursor.y].startswith('❯')
+            if not frame or frame[1] or (screen.cursor.x == 2 if frame[0] else not first):
                 # A settings change must not wait behind a dialog and then
-                # silently take effect when the user closes it.
+                # silently take effect when the user closes it. Its command
+                # has to start the line, also if only spaces are left there.
                 with plugin.update(self.root, timeout=0) as state:
                     self.checked(state)
                     path.unlink()
