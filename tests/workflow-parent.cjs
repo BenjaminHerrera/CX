@@ -381,6 +381,16 @@ assert.equal(parent.projection(f.state.id).delivery,'received');
    assert.equal(parent.record(path.join(path.dirname(f.file),'parent.json')).status,'stopped');assert(!fs.existsSync(owner));
   }finally{clearTimeout(timer);if(running)await running.catch(()=>{});await f.close();}
  });
+ await test('a registration waits for a target lock that is busy for more than half a second',async()=>{
+  const f=await fixture();let timer;
+  try{
+   const first=await parent.register(f.state,f.target,runtime.captureIdentity,{authorize:true});
+   const lock=path.join(first.binding.home,'cx-parent-delivery',parent.hash(JSON.stringify([first.target.endpoint.path,first.target.threadId]))+'.json.lock');
+   parent.atomic(lock,parent.processIdentity());timer=setTimeout(()=>fs.unlinkSync(lock),900);
+   const second=await parent.register(f.state,f.target,runtime.captureIdentity,{authorize:true});
+   assert.notEqual(second.id,first.id);assert(!fs.existsSync(lock));
+  }finally{clearTimeout(timer);await f.close();}
+ });
  await test('shared notice publication heals a missed UI entry even after its state signature was seen',async()=>{
   const f=await fixture();try{process.env.CX_WORKFLOW_PROJECTION_DIR=path.join(f.dir,'projection');process.env.CX_WORKFLOW_CONTEXT='a'.repeat(64);const sessions=require('../container/cx-workflow-sessions.cjs');f.state.status='blocked';f.state.decisions='First';f.save();sessions.publish(f.state);const file=path.join(path.dirname(f.file),'parent-notices.lock');parent.atomic(file,parent.processIdentity());f.state.decisions='Second';f.save();sessions.publish(f.state);fs.unlinkSync(file);sessions.publish(f.state);const ledger=parent.record(path.join(path.dirname(f.file),'parent-notices.json')),ui=parent.record(path.join(process.env.CX_WORKFLOW_PROJECTION_DIR,f.state.id+'.outbox.json'));assert.equal(ledger.pending.length,2);assert.equal(ui.entries.length,2);assert.equal(ui.entries.at(-1).id,ledger.latest.id);assert.equal(ui.entries.at(-1).summary,'Second');assert.equal(f.queue().length,0);}finally{await f.close();}
  });

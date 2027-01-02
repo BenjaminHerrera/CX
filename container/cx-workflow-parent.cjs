@@ -331,7 +331,7 @@ async function register(state,target,captureIdentity,{authorize=false,current=fa
     const candidate=await probe(state,target,captureIdentity,{current,prepared});
     const reg={schema:1,id:randomUUID(),workflow:state.id,revision:state.revision,...candidate,deadline:target?.deadline||null,status:'registered',intent:null,receiver:null,audit:[],authorizedAt:new Date().toISOString()};
     // Retargeting cannot overwrite any uncertain send; retain the old registration.
-    const owned=ownership(reg),targetClose=targetLock(owned);
+    const owned=ownership(reg),targetClose=await retryTarget(()=>targetLock(owned));
     try{
       if(fs.existsSync(owned)){const owner=record(owned);if(owner.workflow!==state.id||owner.registration!==prior?.id)throw Error('Parent target already registered to another receiver');}
       if(prior){const history=directory(path.join(dir,'parent-registrations'));if(fs.readdirSync(history).length>=64)throw Error('Parent registration history limit');atomic(path.join(history,prior.id+'.json'),prior);}

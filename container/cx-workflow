@@ -3138,13 +3138,8 @@ function idleEvidence(state) {
   const claims = [];
   const history = historyRoot(state);
   if (history) {
-    const dir = path.join(history,'cx-workflow-owned');
     const expected = new Set((state.sessions || []).filter(row=>row.id).map(row=>row.id.toLowerCase()));
-    for (const name of fs.readdirSync(dir).sort()) {
-      if (name === '.mutation') throw Error('History ownership busy');
-      if (!/\.(starting|json)$/.test(name)) continue;
-      const claim = workflowSessions.record(path.join(dir,name));
-      if (claim.workflowId !== state.id) continue;
+    for (const {name,claim} of workflowSessions.claims({root:history,workflowId:state.id})) {
       if (name !== claim.id+'.json' || !expected.delete(claim.id)) throw Error('Unexpected native claim');
       claims.push(claim);
     }

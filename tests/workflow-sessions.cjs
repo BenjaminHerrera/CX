@@ -33,8 +33,10 @@ try {
       await new Promise((resolve,reject)=>{holder.stdout.once('data',resolve);holder.once('exit',()=>reject(Error('Gate fixture failed')));});
       if(mode==='exit')await done;
       assert(fs.existsSync(lock));
+      if(mode==='wait')assert.deepEqual(api.claims({root:history,workflowId}),[]);  // So does a look at them.
       api.claim({root:history,agent,id:old,workflowId});
       assert.equal(await done,0);assert(!fs.existsSync(lock));
+      assert.deepEqual([workflowId,randomUUID()].map(workflowId=>api.claims({root:history,workflowId}).map(row=>row.name)),[[old+'.json'],[]]);
       api.release({root:history,agent,id:old,workflowId});
     }
     const transcript=value=>path.join(directory,(agent==='codex'?'rollout-2026-01-01T00-00-00-':'')+value+'.jsonl');
