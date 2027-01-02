@@ -1215,6 +1215,141 @@ const workflowRun=(id,file,jobs,event='pull_request')=>{
   jobs:Object.entries(jobs).map(([name,conclusion],n)=>({id:id*10+n,name,status:conclusion?'completed':'in_progress',conclusion}))};
 };
 const ciFile='.github/workflows/ci.yml',lintFile='.github/workflows/lint.yml';
+await test('CX knows which workflows GitHub skips on a draft or starts when it is ready',async()=>{
+ const {draftWorkflows}=require('../container/cx-workflow-issue.cjs');
+ const rows=text=>draftWorkflows([[ciFile,text]],'main').map(({file,...row})=>row);
+ const pick='    if: github.event.pull_request.draft == false\n';
+ assert.deepEqual(rows('on: pull_request\njobs:\n  ci:\n'+pick+'  test:\n    name: Test ${{ matrix.node }}\n    needs: ci\n    strategy:\n      matrix: {node: [22]}\n  call:\n    needs: [test]\n    uses: ./.github/workflows/x.yml'),
+  [{skips:true,ready:false,late:false,names:['ci','Test ${{ matrix.node }}','call'],starts:['Test ','call (','call / ']}]);
+ assert.deepEqual(rows('on:\n  pull_request:\n    types: [opened, synchronize, ready_for_review]\njobs:\n  ci: {}'),[{skips:false,ready:true,late:false,names:['ci'],starts:[]}]);
+ assert.deepEqual(rows('on:\n  pull_request:\n    types: ready_for_review\njobs:\n  ci: {}'),[{skips:false,ready:true,late:true,names:['ci'],starts:[]}]);
+ // One job without a condition is enough. What starts for other events or branches, or cannot be read, excuses nothing.
+ for(const text of ['on: pull_request\njobs:\n  ci:\n'+pick+'  always: {}','on: push\njobs:\n  ci:\n'+pick,'on: {pull_request: {branches: [other]}}\njobs:\n  ci:\n'+pick,
+  'on: pull_request\njobs:\n  ci:\n'+pick+'    name: ~','on: pull_request\njobs: {}','jobs:\n  ci:\n'+pick]) assert.deepEqual(rows(text),[],text);
+});
+for(const denied of [true,false])await test('a workflow that GitHub skips on a draft has to pass its required checks before the merge, denied='+denied,async()=>{
+ const {failedRequired}=require('../container/cx-workflow');
+ const make=(runs,change={})=>{
+  const f=fixture();
+  // GitHub names the checks, so the plan has no list of its own.
+  f.state.brief.github.requiredChecks=['ci','test (22)'];
+  f.state.preset={plan:{draftWorkflows:require('../container/cx-workflow-issue.cjs').draftWorkflows([[ciFile,`on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review]
+jobs:
+  ci:
+    if: github.event.pull_request.draft == false
+  test:
+    needs: ci
+    strategy:
+      matrix: {node: [22]}`]],'main')}};
+  Object.assign(f.world,{denied,draft:true,requiredApp:15368,runs,...change});
+  return f;
+ };
+ const skipped=()=>workflowRun(50,ciFile,{ci:'skipped',test:'skipped'}),read=async f=>{const {checks}=await f.backend.reconcile(f.state);f.consume();return checks;};
+ const f=make([skipped()]);
+ let checks=await read(f);
+ assert.deepEqual([checks.successful,checks.afterDraft],[false,['ci','test (22)']]);
+ assert.deepEqual(failedRequired({},checks),{failures:[],novel:false},'No worker can correct a skipped job');
+ assert.equal(await f.approve(),false);
+ assert.deepEqual([f.world.draft,f.world.merged,f.state.github.review],[false,false,null]);
+ assert.match(f.state.waitReason,/^check ci \(GitHub skipped it\. If it does not start by itself, close pull request #7 on GitHub and open it again\)/);
+ // Nothing has started yet. Ready alone is no result.
+ checks=await read(f);
+ assert.deepEqual([checks.successful,checks.afterDraft,checks.missing.length>0],[false,undefined,true]);
+ assert.equal(await f.approve(),false);
+ for(const [jobs,failed] of [[{ci:'success','test (22)':null},0],[{ci:'success','test (22)':'failure'},1],[{ci:'success'},0],[{ci:'skipped',test:'skipped'},0]]){
+  f.world.runs=[skipped(),workflowRun(60,ciFile,jobs)];
+  checks=await read(f);
+  assert.equal(failedRequired({},checks).failures.length>0,failed>0);
+  assert.equal(await f.approve(),false);assert(!f.world.merged,JSON.stringify(jobs));
+ }
+ f.world.runs=[skipped(),workflowRun(60,ciFile,{ci:'success','test (22)':'success'})];
+ assert((await read(f)).successful);
+ assert(await f.approve());assert(f.world.merged);
+ assert.equal(f.world.requests.filter(row=>row.url==='graphql').length,1);
+ // None of these is only a matter of the draft.
+ const other=name=>({name,status:'completed',conclusion:'skipped',id:900});
+ for(const [label,runs,change] of [
+  ['an unknown job',[{...skipped(),jobs:[...skipped().jobs,other('new')]}]],
+  ['a job that failed',[workflowRun(50,ciFile,{ci:'failure',test:'skipped'})]],
+  ['a skipped job in a run that started',[workflowRun(50,ciFile,{ci:'skipped','test (22)':'success'})]],
+  ['another workflow that failed',[skipped(),workflowRun(51,lintFile,{lint:'failure'})]],
+  ['another workflow that runs',[skipped(),workflowRun(51,lintFile,{lint:null})]],
+  ['a workflow that CX does not know',[workflowRun(50,lintFile,{ci:'skipped','test (22)':'skipped'})]],
+  ['a push',[workflowRun(50,ciFile,{ci:'skipped',test:'skipped'},'push')]],
+  ['no run yet',[]],
+  ['a failed commit status',[skipped()],{statuses:[{context:'test (22)',state:'failure',id:7}]}],
+  ['a pull request that is no draft',[skipped()],{draft:false}]
+ ]){
+  const g=make(runs,change);
+  checks=await read(g);
+  assert.deepEqual([checks.successful,checks.afterDraft],[false,undefined],label);
+  assert.equal(await g.approve(),false);assert(!g.world.merged,label);
+  assert(!g.world.requests.some(row=>row.method!=='GET'),label);
+ }
+ // A check of another app, or one with another name, does not come from this workflow.
+ for(const check of ['external',...denied?[]:[{context:'ci',appId:10}]]){
+  const g=make([skipped()]);g.state.brief.github.requiredChecks=[check];
+  assert.equal((await read(g)).afterDraft,undefined);
+  assert.equal(await g.approve(),false);assert(g.world.draft&&!g.world.merged);
+ }
+ // Without the permission to merge, CX does not mark it ready, and says what to do.
+ const g=make([skipped()]);g.state.brief.actions=['push','draft-pr'];await read(g);
+ assert.equal(await g.approve(),false);
+ assert(g.world.draft);assert.equal(g.state.status,'waiting');
+ assert.match(g.state.waitReason,/^GitHub starts check ci, check test \(22\) only when .* Mark pull request #7 ready on GitHub$/);
+});
+await test('jobs that start when a draft is marked ready are seen before the merge',async()=>{
+ let time=Date.parse('2026-01-01T00:00:00Z');
+ const make=async(types='[ready_for_review]')=>{
+  const f=fixture({options:{now:()=>time}});
+  f.state.preset={plan:{draftWorkflows:require('../container/cx-workflow-issue.cjs').draftWorkflows([[lintFile,'on:\n  pull_request:\n    types: '+types+'\njobs:\n  lint: {}']],'main')}};
+  f.state.brief.github.requiredChecks=['ci'];
+  const runs=[workflowRun(50,ciFile,{ci:'success'})];
+  if(types!=='[ready_for_review]')runs.push(workflowRun(51,lintFile,{lint:'success'}));
+  Object.assign(f.world,{draft:true,requiredApp:15368,runs});
+  await f.backend.reconcile(f.state);f.consume();
+  assert.equal(await f.approve(),false);
+  assert.deepEqual([f.world.draft,f.world.merged,f.state.status],[false,false,'waiting']);
+  return f;
+ };
+ const finish=f=>f.backend.finish(f.state,{role:'coordinator'});
+ for(const types of ['[ready_for_review]','[opened, synchronize, ready_for_review]']){
+  const f=await make(types);
+  for(const seconds of [0,60,59]){
+   time+=seconds*1000;
+   assert.equal(await finish(f),false);assert(!f.world.merged);
+   assert.equal(f.state.waitReason,'Jobs that start now that the PR is ready: '+lintFile);
+  }
+  for(const result of [null,'failure']){
+   f.world.runs=[...f.world.runs.filter(run=>run.id<60),workflowRun(60,lintFile,{lint:result})];
+   await finish(f);f.consume();
+   assert.equal(await f.approve(),false);assert(!f.world.merged,String(result));
+  }
+  f.world.runs=[...f.world.runs.filter(run=>run.id<60),workflowRun(60,lintFile,{lint:'success'})];
+  await f.backend.reconcile(f.state);f.consume();
+  assert(await f.approve());assert(f.world.merged);
+ }
+ // A filter can keep the workflow from starting at all. Then the other checks decide after two minutes.
+ const quiet=await make();time+=120000;
+ assert(await finish(quiet));assert(quiet.world.merged);
+ // Nothing comes from a workflow that is switched off.
+ const off=await make();off.world.workflows=[{path:lintFile,state:'disabled_manually'}];
+ assert(await finish(off));assert(off.world.merged);
+});
+await test('a required check that starts only when the draft is ready does not hold the draft',async()=>{
+ const f=fixture();
+ f.state.preset={plan:{draftWorkflows:require('../container/cx-workflow-issue.cjs').draftWorkflows([[ciFile,'on:\n  pull_request:\n    types: [ready_for_review]\njobs:\n  ci: {}']],'main')}};
+ f.state.brief.github.requiredChecks=['ci'];
+ Object.assign(f.world,{draft:true,requiredApp:15368,runs:[workflowRun(51,lintFile,{lint:'success'})]});
+ assert.deepEqual((await f.backend.reconcile(f.state)).checks.afterDraft,['ci']);f.consume();
+ assert.equal(await f.approve(),false);
+ assert.deepEqual([f.world.draft,f.world.merged],[false,false]);assert.match(f.state.waitReason,/^check ci$/);
+ f.world.runs.push(workflowRun(60,ciFile,{ci:'success'}));
+ await f.backend.reconcile(f.state);f.consume();
+ assert(await f.approve());assert(f.world.merged);
+});
 await test('CX does not wait for a workflow that is switched off on GitHub, unless GitHub requires its check',async()=>{
  const nightly='.github/workflows/nightly.yml';
  const make=(change={},names=['ci','deep'])=>{

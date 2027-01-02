@@ -731,10 +731,16 @@ success. Discovered jobs with `if`, path filters or a `types` list missing
 either `opened` or `synchronize` only have to succeed when they run. This also
 applies to jobs that depend on them through one or more `needs` declarations.
 The plan names the conditional prerequisites for each job. CX ignores
-a skipped run only if all its jobs are skipped and listed as
-conditional. GitHub-required jobs remain mandatory. CX checks for newly
-started jobs after marking a draft ready. `waitReason` names outstanding
+a skipped run only if all its jobs are skipped and have a condition.
+GitHub-required jobs remain mandatory. `waitReason` names outstanding
 checks. A failed job goes back to the implementer for correction.
+
+**Drafts.** When the plan is made, CX also notes which workflows GitHub can skip as a
+whole, and which start for `ready_for_review` (`draftWorkflows` in the plan). If only
+checks from these are missing, CX marks the draft ready after the last review. They have
+to pass before another last review leads to the merge. CX also gives other jobs
+that start for `ready_for_review` two minutes to appear. A file that CX cannot read is
+not in the plan, and then a skipped run blocks the merge.
 
 **Workflows that are switched off.** If a discovered job has no run, CX asks GitHub
 whether its workflow is switched off, and then no longer waits for it. The journal

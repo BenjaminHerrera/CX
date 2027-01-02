@@ -142,8 +142,14 @@ GitHub enforces restrictions. CX applies its checks to its own merges.
   to supply a replacement list. GitHub's own requirements always apply.
 - **Every Actions run that starts on the PR's latest commit has to succeed**,
   including optional ones. CX treats a skipped run as never started only
-  when every job in it was skipped and listed as conditional. GitHub-required
-  jobs always have to pass. CX checks again after marking a draft ready.
+  when every job in it was skipped and has a condition. GitHub-required
+  jobs always have to pass.
+- **Jobs that do not run on drafts are fine.** CX reviews the draft, marks it
+  ready, and waits for these jobs before it merges. If your jobs have
+  `if: github.event.pull_request.draft == false`, add `ready_for_review` to the
+  `types` of `pull_request`, together with `opened`, `synchronize` and `reopened`.
+  Otherwise GitHub does not start them. CX then merges without them, or asks you to
+  close the pull request and open it again if GitHub requires them.
 - **A workflow that is switched off in the Actions tab** holds nothing up. The
   plan names it. If GitHub requires one of its checks, CX still waits for it.
   Then switch the workflow on, or remove the rule.

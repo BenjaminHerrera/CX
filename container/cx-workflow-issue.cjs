@@ -420,6 +420,40 @@ function changesPerRun(text = '') {
       .test(expression.replace(/'(?:[^']|'')*'/g,"''")));
 }
 
+// What a workflow file starts for a pull request into this branch, or null.
+function pullRequestPart(text, branch) {
+  const {on,jobs} = metadata(text);
+  if (on === undefined) throw Error('unrecognized workflow trigger');
+  const events = Array.isArray(on) ? on : [on];
+  if (!events.includes('pull_request') && !Object.hasOwn(on,'pull_request')) return null;
+  const filters = on.pull_request || {};
+  if (!targetsBranch(filters,branch)) return null;
+  if (!jobs || !Object.keys(jobs).length) throw Error('unrecognized jobs');
+  return {filters,entries:Object.entries(jobs)};
+}
+
+// A matrix, an expression or a called workflow makes a name longer. Return how such names begin, or null for a fixed name.
+function nameStarts(name, job) {
+  return name.includes('${{') ? [name.split('${{')[0]] : job.strategy || job.uses ? [name+' (',name+' / '] : null;
+}
+
+// GitHub can skip a whole workflow while a pull request is a draft, or start it only when the draft is marked ready. CX has to
+// know these files also if GitHub or the owner names the checks. A file that it cannot read is left out, and nothing is excused.
+function draftWorkflows(workflows, branch) {
+  return workflows.flatMap(([file,text]) => {
+    try {
+      const {filters,entries} = pullRequestPart(text,branch) || {entries:[]};
+      const types = [].concat(filters?.types ?? []), ready = types.includes('ready_for_review');
+      const skips = entries.length > 0 && [...jobConditions(entries,[]).values()].every(reasons=>reasons.length);
+      if (!ready && !skips) return [];
+      const names = entries.map(([id,job])=>job.name ?? id);
+      if (!names.every(name=>typeof name === 'string' && name.trim())) return [];
+      return [{file,skips,ready,late:ready && !types.includes('synchronize'),names,
+        starts:entries.flatMap(([,job],i)=>nameStarts(names[i],job) || [])}];
+    } catch { return []; }
+  });
+}
+
 const blobOf = text => createHash('sha1').update('blob '+Buffer.byteLength(text)+'\0').update(text).digest('hex');
 
 // A workflow of the same repository that this one calls also decides about the names of the jobs, and so does what that one calls.
@@ -435,21 +469,16 @@ async function discoverJobs(workflows, branch, backend, root, off = new Set()) {
   const jobs = [], uncertainties = [], texts = new Map(workflows);
   for (const [file,text] of workflows) {
     try {
-      const {on,jobs:definitions} = metadata(text);
-      if (on === undefined) throw Error('unrecognized workflow trigger');
-      const events = Array.isArray(on) ? on : [on];
-      if (!events.includes('pull_request') && !Object.hasOwn(on,'pull_request')) continue;
-      const filters = on.pull_request || {};
-      if (!targetsBranch(filters,branch)) continue;
-      if (!definitions || !Object.keys(definitions).length) throw Error('unrecognized jobs');
+      const part = pullRequestPart(text,branch);
+      if (!part) continue;
       if (off.has(file)) {
         uncertainties.push(file+' is switched off on GitHub, so CX does not wait for its jobs.');
         continue;
       }
+      const {filters,entries} = part;
       const conditions = Object.keys(filters).filter(key=>['paths','paths-ignore'].includes(key));
       if (Object.hasOwn(filters,'types') && !(Array.isArray(filters.types) &&
           ['opened','synchronize'].every(type=>filters.types.includes(type)))) conditions.push('types');
-      const entries = Object.entries(definitions);
       const byJob = jobConditions(entries,conditions);
       const dynamic = [], staticNames = new Set();
       for (const [id,job] of entries) {
@@ -458,9 +487,9 @@ async function discoverJobs(workflows, branch, backend, root, off = new Set()) {
         const row = {file,id,conditional:!!reasons.length,conditions:reasons,names:[]};
         jobs.push(row);
         if (typeof name !== 'string' || !name.trim()) throw Error('unsupported job name');
-        if (job.strategy || job.uses || name.includes('${{')) {
+        const prefixes = nameStarts(name,job);
+        if (prefixes) {
           row.runtime = job.uses ? 'reusable workflow' : job.strategy ? 'matrix' : 'expression';
-          const prefixes = name.includes('${{') ? [name.split('${{')[0]] : [name+' (',name+' / '];
           dynamic.push({row,prefixes,changing:changesPerRun(name) || changesPerRun(job.strategy)});
         } else {
           row.names.push(name);
@@ -653,7 +682,7 @@ async function discoverIssue(args, batch = false, inherited, previous, cache) {
     await discoverJobs(texts,baseBranch,backend,root,texts.length ? await backend.switchedOff(root) : undefined);
   const inputs = {repository, issue, baseBranch, base, title: item.title,
     platform: process.env.CX_AGENT || 'codex', offline, docs: files.includes(docs), requiredChecks,
-    discovery, unavailableRules:github.unavailableRules, host, project:settings,
+    discovery, draftWorkflows:draftWorkflows(texts,baseBranch), unavailableRules:github.unavailableRules, host, project:settings,
     processNotes: issueNotes(context.body), flags, owner, skipChecks:invocation.skipChecks, maybeSkip:invocation.maybeSkip,
     inferChecks:required => localChecks(workflows.flatMap(file => ciCommands(read(file), required)))};
   let plan;
@@ -1083,4 +1112,4 @@ function batchComment(batch, row) {
   ].filter(Boolean).join('\n\n');
 }
 
-module.exports = {issuesOfPull, tierFor, limitsFor, placeCommits, issueChecks, neededCommits, pullsOf, testCommands, repositoryRoot, dependenciesOf, blockersOf, localChecks, discoverJobs, validateApprovals, schedule, dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};
+module.exports = {issuesOfPull, tierFor, limitsFor, placeCommits, issueChecks, neededCommits, pullsOf, testCommands, repositoryRoot, dependenciesOf, blockersOf, localChecks, discoverJobs, draftWorkflows, validateApprovals, schedule, dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};
