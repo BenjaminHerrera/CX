@@ -7282,6 +7282,63 @@ else:
         self.assertEqual(buttons(), [[], []])
         self.assertEqual(sum(p['prompt'] != '' and 'queue has ended' in p['prompt'] for p in self.lines('prompts')), 0)  # Nothing goes to the assistant.
 
+    async def test_an_issue_that_ends_between_two_looks_is_told_once(self):
+        queue = str(uuid.uuid4())
+        now = lambda ago=0: time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - ago))
+        items = []
+
+        def issue(number, state, updated=None, **more):
+            identity = str(uuid.uuid4())
+            items.append(dict(dict(id=identity, shortId=identity[:8], task=f'issue-{number}', batch=queue, state=state, running=state == 'running', worker='-', elapsedSeconds=20,
+                                   pr=None, nextCommand=None, updated=updated or now()), **more))
+            return items[-1]
+
+        async def poll():
+            (self.home / 'workflows.json').write_text(json.dumps(items))
+            await bot.poll_workflows()
+            await bot.poll_workflows()
+        told = lambda place, number: [bool(m['flags'] & module.SILENT) for m in self.discord.messages.get(place, []) if f'Issue \\#{number}:** Finished' in m['content']]
+        issue(1, 'completed')
+        waits = issue(2, 'ready')
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        await poll()
+        self.assertEqual(bot.store.state['workflows'], {})  # A new bot does not report what was over before.
+        record = dict(id=queue, active=False, project=str(self.project), session='claude:' + bot.store.state['channels'][channel]['id'])
+        module.supervisor.Store(self.data).write(f'{queue}.json', record)
+        issue(3, 'completed')  # It took less than a minute, and its queue has ended with it.
+        waits.update(state='completed')
+        await poll()
+        board = bot.store.state['board']
+        self.assertEqual([told(place, number) for number in (1, 2, 3) for place in (channel, board)], [[], [], [False], [True], [False], [True]])
+        self.assertEqual(len([m for m in self.discord.messages[board] if m.get('embeds')]), 2)
+        # Also while the bot was off, but not what ended long ago, even if it changes later.
+        await self.end(bot)
+        issue(4, 'completed')
+        old = issue(5, 'completed', now(5 * 86400))
+        bot = await self.begin()
+        await poll()
+        old.update(updated=now())
+        await poll()
+        self.assertEqual([told(channel, number) for number in range(1, 6)], [[], [False], [False], [False], []])
+        # A deletion takes the card away. A list from before it is no reason for a new one.
+        gone = items[2]['id']
+        (bot.store.root / ('deleted-workflow-' + gone)).touch(mode=0o600)
+        await bot.removed_items()
+        await poll()
+        self.assertNotIn(gone, bot.store.state['workflows'])
+        items.clear()
+        await poll()
+        self.assertEqual(bot.store.state['old_workflows'], dict(projects=[str(self.project)], ids=[]))
+        # A project that was away for a while starts anew.
+        self.config['projects'] = []
+        await poll()
+        issue(6, 'completed')
+        self.config['projects'] = [dict(name='demo', path=str(self.project))]
+        await poll()
+        self.assertEqual(told(channel, 6) + told(board, 6), [])
+
     async def test_a_stopped_queue_leaves_its_questions_to_the_card(self):
         bot = await self.begin()
         queue, identity = str(uuid.uuid4()), str(uuid.uuid4())

@@ -66,6 +66,7 @@ MARK = dict(working='🟢', asking='🟡', open='🔵', closed='⚪', archived='
 DISCORD_EPOCH = 1420070400000
 IMAGES = {'image/png', 'image/jpeg', 'image/gif', 'image/webp'}
 AGENTS = dict(codex='Codex', claude='Claude')
+ENDED = 'completed', 'cancelled', 'failed'  # States of a workflow
 
 
 def sent_at(snowflake):
@@ -573,6 +574,7 @@ class Store:
         self.state.setdefault('channels', {})
         self.state.setdefault('threads', {})
         self.state.setdefault('workflows', {})
+        self.state.setdefault('old_workflows', dict(projects=[], ids=[]))  # Ended without a card: the projects that the bot has looked at, and what is no news there.
         self.state.setdefault('timers', {})  # 'CLI:conversation': timers. They outlive the channel.
 
     def load(self, name):
@@ -4197,6 +4199,7 @@ class Bot:
                         if card and card.get('message'):
                             await self.delete_receipt_target(f"/channels/{card['channel']}/messages/{card['message']}")
                         cards.pop(identity, None)
+                        self.store.state['old_workflows']['ids'].append(identity)  # A list from before the deletion can still name it.
                         self.store.save()
                     elif kind in AGENTS:
                         if (kind, identity) in keys:
@@ -4810,27 +4813,36 @@ class Bot:
 
     async def poll_workflows(self):
         """One card per workflow. It is edited in place and notifies at the end."""
-        items = []
-        for project in self.projects():
-            code, output, _ = await self.run('workflows', 'list', project['path'], '--json', timeout=60)
+        items, paths, read = [], [project['path'] for project in self.projects()], []
+        for path in paths:
+            code, output, _ = await self.run('workflows', 'list', path, '--json', timeout=60)
             if not code:
                 with contextlib.suppress(ValueError):
                     value = json.loads(output)
                     found = value.get('workflows', []) if isinstance(value, dict) else value
-                    items += [dict(item, path=project['path']) for item in found if isinstance(item, dict) and item.get('id')]
+                    items += [dict(item, path=path) for item in found if isinstance(item, dict) and item.get('id')]
+                    read.append(path)
         self.workflows = items
         looked_after, saved = await asyncio.to_thread(self.supervised), await asyncio.to_thread(self.saved_answers)
-        cards = self.store.state['workflows']
+        cards, old = self.store.state['workflows'], self.store.state['old_workflows']
+        # A short issue can start and end between two looks. What ended before the first look at its project is no news.
+        old['ids'] += [item['id'] for item in items if item.get('state') in ENDED and item['id'] not in cards and item['id'] not in old['ids']
+                       and (item['path'] not in old['projects'] or not recent(item.get('updated')))]
+        old['projects'] = [path for path in paths if path in read or path in old['projects']]
+        if len(read) == len(paths):
+            listed = {item['id'] for item in items}
+            old['ids'] = [identity for identity in old['ids'] if identity in listed]
         for item in items:
-            queue = item['id'] if item['id'] in looked_after else item.get('batch')
-            item['supervised'] = queue in looked_after
-            item['asker'] = looked_after.get(queue)
+            queue = looked_after.get(item['id']) or looked_after.get(item.get('batch')) or {}
+            finished = item.get('state') in ENDED
+            item['supervised'] = bool(queue.get('active'))
+            item['asker'] = queue.get('session') if item['supervised'] or finished else None  # The last issue can end together with its queue.
             item['waitsFor'] = saved.get((item['id'], (item.get('question') or {}).get('id')))
             card = cards.get(item['id'])
             if card is None:
                 # An old question that nobody answered is no news after an update.
-                if (not item.get('running') and item.get('state') != 'interrupted' and not item.get('nextCommand')
-                        and not (item.get('question') and recent(item.get('updated')))):
+                news = item['id'] not in old['ids'] if finished else item.get('question') and recent(item.get('updated'))
+                if not news and not item.get('running') and item.get('state') != 'interrupted' and not item.get('nextCommand'):
                     continue
                 card = cards[item['id']] = dict(channel=None, message=None)
             if card.get('ended') and not item.get('running'):
@@ -4841,9 +4853,10 @@ class Bot:
         self.store.save()
 
     def supervised(self):
-        """The batches and workflows of active queues. Their supervisor answers, recovers, and asks the owner only if it has to."""
+        """The queues, by their batches and workflows. The supervisor of an active one answers, recovers, and asks the owner only if it has to."""
         with contextlib.suppress(supervisor.Problem, OSError):
-            return {identity: record.get('session') for record in supervisor.Store(self.data_home).queues().values() if record and record.get('active') for identity in (record['id'], *(record.get('workflows') or []))}
+            records = sorted(filter(None, supervisor.Store(self.data_home).queues().values()), key=lambda record: bool(record.get('active')))
+            return {identity: record for record in records for identity in (record['id'], *(record.get('workflows') or []))}
         return {}
 
     def saved_answers(self):
@@ -4882,7 +4895,7 @@ class Bot:
 
     async def draw_workflow(self, item, card):
         state = item['state']
-        finished = state in ('completed', 'cancelled', 'failed')
+        finished = state in ENDED
         # Between an answer and the next step, the saved state is "paused" for a moment, or until the batch has a place.
         answered = item.get('queued') or item.get('revised') or state == 'paused' and time.time() - card.get('answered', 0) < 120
         stuck = not item.get('queued') and bool(item.get('nextCommand')) or not answered and state in ('interrupted', 'needs-recovery', 'blocked', 'waiting-for-user', 'paused', 'stale')
