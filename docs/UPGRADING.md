@@ -82,9 +82,9 @@ the same channel when it is done, or why it failed. If it failed, your version s
 <a id="upgrade-to-v230"></a>
 <a id="update-from-an-earlier-cx-checkout"></a>
 
-## 🚀 Upgrade to 2.12.0
+## 🚀 Upgrade to 2.12.1
 
-**From 2.10 or 2.11, run `cx update`.** Open sessions, the Discord bot and queues [move by themselves](#update-with-one-command).
+**From 2.10 or later, run `cx update`.** Open sessions, the Discord bot and queues [move by themselves](#update-with-one-command).
 
 From an earlier version:
 
@@ -98,14 +98,14 @@ From an earlier version:
    ./install.sh
    ```
 
-   From a release, extract `cx-2.12.0-install.tar.gz` and run `./install.sh`
+   From a release, extract `cx-2.12.1-install.tar.gz` and run `./install.sh`
    inside it. If you installed with `--prefix`, use the same prefix again.
 4. Restart the Discord bot, also for the last time: `cx discord stop`, then `cx discord start`. If you
    started it with `cx discord enable`, run that command again instead.
 5. Check the result and start a new session:
 
    ```bash
-   cx --version     # cx 2.12.0
+   cx --version     # cx 2.12.1
    cx --doctor
    cx update --auto on   # if CX should update itself from now on
    ```
@@ -164,10 +164,10 @@ From an earlier version:
 - **Codex gets the current guide now.** Some installations still had the text of an old
   version, and Codex did not know that it can send files to Discord or hand a board to a queue.
   The installer updates every text that CX ever shipped, keeps your settings around it and saves
-  the old file as `config.toml.previous`. If you wrote your own text, it stays. The installer
-  then says so, and `cx --doctor` shows a note. In this case, copy what is missing from
-  `container/cx-guidance.txt` to your `developer_instructions`. SSH sessions and Claude Code get
-  everything without this step. Open your Codex sessions again.
+  the old file as `config.toml.previous`. If you wrote your own text, it stays, and the installer
+  says so. `cx --doctor` then names the paragraphs of `container/cx-guidance.txt` that are missing
+  in your `developer_instructions`, and the line where they belong. Copy the ones that you want.
+  SSH sessions and Claude Code get everything without this step. Open your Codex sessions again.
 - **An issue with an open pull request is not started again.** Until now, CX could open a
   second one. It now names the first one, and `--continue-drafts`
   [continues it](WORKFLOWS.md#existing-pull-requests).

@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
 import {zstdCompressSync} from 'node:zlib';
-import {codexClient,listSessions,readMessages,renameSession,clean,repairMenuPaths} from '../container/cx-session-menu.mjs';
+import {codexClient,compressedStarts,listSessions,readMessages,renameSession,clean,repairMenuPaths} from '../container/cx-session-menu.mjs';
 import {removeSession} from '../container/cx-sessions.mjs';
 const root=fs.mkdtempSync(path.join(path.dirname(fileURLToPath(import.meta.url)),'../.cx-test-menu-'));
 const id='11111111-1111-4111-8111-111111111111',other='22222222-2222-4222-8222-222222222222';
@@ -200,6 +200,47 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     const deletes=fs.readFileSync(env.CX_TEST_CALLS,'utf8').trim().split('\n').map(line=>JSON.parse(line)).filter(call=>call.method==='thread/delete');
     assert.deepEqual(deletes.map(call=>call.params.threadId),[id,other]);
     assert.ok(deletes.every(call=>call.home===home));
+  });
+  await test('compressed rollouts of workers name their first folder',async()=>{
+    const store=path.join(root,'starts'),day=path.join(store,'sessions/2026/12/01'),archive=path.join(store,'archived_sessions');
+    fs.mkdirSync(day,{recursive:true});fs.mkdirSync(archive,{recursive:true});
+    const ids=[...'123456789'].map(digit=>digit.repeat(8)+'-3333-4333-8333-333333333333');
+    const write=(dir,id,payload,{suffix='',plain=false}={})=>{
+      const lines=JSON.stringify({type:'session_meta',payload:{id,source:'exec',cwd:'/work/'+ids.indexOf(id),...payload}})+'\n'+JSON.stringify({type:'turn_context',payload:{cwd:'/later'}})+'\n';
+      const file=path.join(dir,`rollout-2026-12-01T00-00-00-${id}${suffix}.jsonl`);
+      fs.writeFileSync(plain?file:file+'.zst',plain?lines:zstdCompressSync(lines));return file;
+    };
+    write(day,ids[0],{base_instructions:{text:'x'.repeat(200000)}});
+    write(archive,ids[1],{source:{subagent:{other:'review'}}},{suffix:'_'+other});
+    write(day,ids[2],{source:'cli'});                                       // With a terminal, so it belongs to the user.
+    write(day,ids[3]);write(archive,ids[3]);                                // Two files for one conversation
+    write(day,ids[4]);write(day,ids[4],{},{plain:true});                    // The bot reads the plain one.
+    write(day,ids[5],{id:other});                                           // Another conversation
+    fs.writeFileSync(write(day,ids[6])+'.zst','Not a Zstandard frame');
+    fs.symlinkSync(write(archive,ids[7])+'.zst',path.join(store,'link'));fs.renameSync(path.join(store,'link'),write(archive,ids[7])+'.zst');
+    write(day,ids[8],{base_instructions:{text:'x'.repeat(5000000)}});       // Larger than any real header
+    const expected={[ids[0]]:'/work/0',[ids[1]]:'/work/1'};
+    assert.deepEqual(await compressedStarts(store),expected);
+    // What was read once is not opened again, as long as its size and time are the same.
+    const opened=[],real=fs.createReadStream;
+    fs.createReadStream=(file,...rest)=>{opened.push(path.basename(file));return real(file,...rest);};
+    try {
+      assert.deepEqual(await compressedStarts(store),expected);assert.deepEqual(opened,[]);
+      const other=write(day,ids[0],{cwd:'/work/new'})+'.zst';
+      assert.deepEqual(await compressedStarts(store),{...expected,[ids[0]]:'/work/new'});assert.deepEqual(opened,[path.basename(other)]);
+      fs.rmSync(other);opened.length=0;
+      assert.deepEqual(await compressedStarts(store),{[ids[1]]:'/work/1'});assert.deepEqual(opened,[]);
+      const cache=path.join(store,'cx-compressed-starts.json');
+      assert.equal(fs.statSync(cache).mode&0o777,0o600);assert.ok(!fs.readFileSync(cache,'utf8').includes(ids[0]));
+      // A damaged or foreign cache is read again and never followed.
+      const outside=path.join(root,'outside.json');fs.writeFileSync(outside,'keep');
+      for(const damage of [()=>fs.writeFileSync(cache,'null'),()=>fs.writeFileSync(cache,'{"x'),()=>{fs.rmSync(cache);fs.symlinkSync(outside,cache);}]) {
+        damage();assert.deepEqual(await compressedStarts(store),{[ids[1]]:'/work/1'});
+      }
+      assert.equal(fs.readFileSync(outside,'utf8'),'keep');assert.ok(fs.lstatSync(cache).isFile());
+      assert.deepEqual(fs.readdirSync(store).filter(name=>name.startsWith('.cx-')),[]);
+    } finally {fs.createReadStream=real;}
+    assert.deepEqual(await compressedStarts(path.join(root,'nowhere')),{});
   });
   await test('repair skips corrupt or truncated rollouts and requires a verified full ID',async()=>{
     const store=path.join(root,'repair'),home=path.join(root,'stable'),dir=path.join(store,'archived_sessions');

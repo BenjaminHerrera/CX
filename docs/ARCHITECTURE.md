@@ -111,7 +111,9 @@ for open live integration gates; fixtures do not prove live terminal or site par
 
 Sessions, `cx sessions remove ID`, `cx workflows remove ID` and the Discord
 menu share the host planner in `bin/cx_delete.py`. It checks native descendants
-and joins exact `startingSession` IDs to CX workflow records. The host binds
+and joins exact `startingSession` IDs to CX workflow records. Queues from before
+this ID was passed on take it from the record of the supervisor, for the display
+and for the selection of a deletion. The saved state stays as it is. The host binds
 project paths to the data home and environment store by context hash. The
 brief supplies only the path within a known mount.
 
@@ -380,6 +382,16 @@ the bot. It reads the saved states through `cx workflows list` and acts only thr
 commands, with the policy that the owner saved. The bot takes `notice` and `decide` on its
 socket, posts each notice once and returns the ID of the message as the receipt.
 
+**Workflow cards.** The bot keeps one card per workflow and edits it in place. It makes a
+card for a workflow that it sees at work or that needs the owner. For each project it also
+saves the time of its last successful look. A workflow that has started after that time and
+is completed or failed gets its card and one message, although no look has seen it at work,
+for example because the bot was off. If these are more than five at once, they only get
+their cards, without messages. This ends three days after the last change of the
+workflow. Everything else that has ended without a card is old and stays silent: also if
+another store answers for the folder, and after a cleanup or a deletion, which change the
+time of the last change but not of the start. The bot saves each card before the next one.
+
 **Timers.** `/timer` stores a text and a time under the conversation ID in the bot's
 private state. A due timer enters the same queue as a message of the owner, so it has no
 rights of its own. Only the owner can create one, and an assistant cannot. The bot checks
@@ -466,7 +478,9 @@ connection. A new question waits 0.4 seconds, so that the words that explain it
 come first. When the bot joins in the middle of a turn, it adds what the channel
 misses of this turn.
 
-Only the host can write a delivery request. The PTY supervisor checks the
+Only the host can write a delivery request. The PTY supervisor waits for a
+second without a key. Text that was typed in the last ten seconds must also be on
+the screen, without a change for a second. The supervisor checks the
 display generation and composer, claims the request once and holds keyboard
 input through draft stashing, bracketed pastes and Enter. It rechecks the
 display between stages. If a redraw, state read or lock is late, the supervisor
@@ -491,7 +505,8 @@ the conversation. The bot tries again later.
 | Codex, both | `thread/backgroundTerminals/list`, child threads | `thread/tokenUsage/updated` | `account/rateLimits/read` and `updated` |
 
 The hooks keep the tasks of the last Stop event in their private file, so a bot that joins
-later knows them, too. For the limits of a joined Claude session, the bot sends the control
+later knows them, too. A bot that only follows the terminal shows them in its status message.
+For the limits of a joined Claude session, the bot sends the control
 request `get_usage` to a second Claude process in the same container. That process loads no
 conversation, settings, hooks or MCP servers, calls no model and ends right away. Like
 every start of Claude Code, it can update `.claude.json` in the account's profile. Codex
@@ -527,8 +542,11 @@ directory can still identify a workflow worktree by its UUID under the
 default or configured workflow root.
 The bot checks the Codex rollout header or the first Claude record with a
 working directory within 50 lines, with a 4 MiB limit per file. For Codex,
-the session UUID precedes any optional rollout UUID suffix. The bot does not
-read compressed rollouts, so they supply no evidence. The directory counts
+the session UUID precedes any optional rollout UUID suffix. The history helper
+reads the header of compressed rollouts with the same limit and reports where
+conversations without a terminal began. A conversation with two such files has
+no evidence. The helper remembers what it has read in `cx-compressed-starts.json` in the
+Codex history, by name, size and time of each file. The directory counts
 only for a conversation that started without a terminal, as workers do
 (`codex exec` with its agents, or `claude --print`), and only while the
 workflow runs or after its records are gone. A finished workflow has recorded
@@ -880,7 +898,9 @@ mutation gate serializes ownership publication with archive/delete operations.
 Codex native initialization publishes a conservative starting guard before spawn,
 then replaces it with the authoritative `thread.started` identity; Claude can
 preassign a supported explicit session UUID. Starting and uncertain records block
-mutation until reconciled. Waiting and paused contexts retain ownership. Display
+mutation until reconciled. Opening a conversation during a start is allowed only if its
+native file proves that it began outside of this workflow's worktree, where every worker
+starts. Waiting and paused contexts retain ownership. Display
 projections cannot authorize mutation or establish liveness.
 
 Claude subagent membership uses a separate `kind: "claude-subagent"` record with

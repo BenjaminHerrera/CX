@@ -65,11 +65,12 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  }
  if(role==='acceptance')text=JSON.stringify({head,action:'approve',summary:'Accepted',feedback:''});
  if(role==='coordinator'){
+ const weighs=input.includes('The owner has changed the accepted brief after the last work');
  const countFile=path.join(process.cwd(),'.git-fixture-review');
  const count=Number(fs.existsSync(process.env.CX_FIXTURE_COUNT)?fs.readFileSync(process.env.CX_FIXTURE_COUNT):0);
  fs.writeFileSync(process.env.CX_FIXTURE_COUNT,String(count+1));
  if((process.env.CX_FIXTURE_MODE==='review-feedback'&&count===0)||(process.env.CX_FIXTURE_MODE==='approval-feedback'&&count===1))fs.appendFileSync(process.env.CX_FIXTURE_SPOOL,JSON.stringify({event:'review_comment',deliveryId:'arrived-during-review',data:{body:'PENDING_REVIEW_MARKER'}})+'\\n');
- const action=process.env.CX_FIXTURE_MODE==='approve'?'approve':process.env.CX_FIXTURE_MODE==='blocked'?(count===0?'blocked':count===1?'implement':'approve'):count===0?'implement':process.env.CX_FIXTURE_MODE==='corrections'?'revise':process.env.CX_FIXTURE_MODE==='wait'&&count===1?'wait':'approve';
+ const action=weighs?(input.includes('Also print the name')?'revise':'wait'):process.env.CX_FIXTURE_MODE==='approve'?'approve':process.env.CX_FIXTURE_MODE==='blocked'?(count===0?'blocked':count===1?'implement':'approve'):count===0?'implement':process.env.CX_FIXTURE_MODE==='corrections'?'revise':process.env.CX_FIXTURE_MODE==='wait'&&count===1?'wait':'approve';
  const leak=process.env.CX_FIXTURE_MODE==='leak'?' '+process.env.CX_FIXTURE_LEAK:'';
  text=JSON.stringify({action,head,summary:leak?'Fixture verdict'+leak:action==='blocked'?'Scope change needs an owner decision: also refactor the parser':'Fixture verdict',feedback:leak?'Feedback'+leak:action==='blocked'?'Unresolved: widen scope to the parser refactor?':'Stay in accepted scope'});
  }
@@ -193,13 +194,16 @@ await test('worker checks share runtime environment without evidence and require
  const probe="const env=process.env;if(env.TMPDIR!==process.argv[1]||env.GITHUB_TOKEN||Object.keys(env).some(k=>k.startsWith('CX_')))process.exit(3);console.log('private output')";
  state.brief={...baseBrief,checks:[{name:'failed',argv:[process.execPath,'-e',"console.error('x'.repeat(3000)+' failure fixture-only password=hidden');process.exitCode=7"]},{name:'environment',argv:[process.execPath,'-e',probe,state.tmpdir]}]};
  const before=JSON.stringify(state);fs.writeFileSync(file,before);
- const checks=cwd=>spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'checks'],{cwd,env:{...process.env,CX_WORKFLOW_ID:state.id,GITHUB_TOKEN:'fixture-only'},encoding:'utf8'});
+ const checks=(cwd,...names)=>spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'checks',...names],{cwd,env:{...process.env,CX_WORKFLOW_ID:state.id,GITHUB_TOKEN:'fixture-only'},encoding:'utf8'});
  assert.match(checks(repo).stderr,/current workflow worktree/);
  const result=checks(state.worktree);assert.equal(result.status,1);assert.equal(result.stdout,'"failed" exit 7\n"environment" exit 0\n',result.stderr);
  assert(result.stderr.length<1100);assert.match(result.stderr,/failure \[REDACTED\] password=\[REDACTED\]/);
  assert.doesNotMatch(result.stderr,/private output|hidden|fixture-only/);
+ // One of them, by its name
+ const one=checks(state.worktree,'environment');assert.equal(one.stdout,'"environment" exit 0\n',one.stderr);
+ assert.match(checks(state.worktree,'environment','missing').stderr,/no check with the name missing\. It has: failed, environment/);
  assert.equal(fs.readFileSync(file,'utf8'),before);assert.deepEqual(fs.readdirSync(dir).sort(),['state.json','worktree']);
- assert.match(workflow.prompt(state,'implementer',{}),/cx-workflow checks/);
+ assert.match(workflow.prompt(state,'implementer',{}),/cx-workflow checks NAME/);
 });
 await test('worker checks apply the brief runtime limit',()=>{
  const state=fixture(),dir=path.join(storage,state.id);
@@ -340,11 +344,13 @@ for(const platform of ['codex','claude']){
     advance:(state,decision,{localAccept})=>localAccept(state,decision,decision.head)});
    delete require.cache[modulePath];runtime=require(modulePath);
   }finally{github.createBackend=original;require.cache[modulePath]=cached;}
-  for(const mode of ['interrupted','interrupted-correction','flaky','settled','open']){
-   reset(mode);
+  // What follows a new brief. A worker comes first only if the coordinator says so, or if only the limit has changed and findings are open.
+  const after={settled:['reviewer','acceptance'],open:['reviewer'],note:['coordinator','reviewer','acceptance'],wanted:['coordinator','implementer','reviewer'],raised:['implementer','reviewer']};
+  for(const mode of ['interrupted','interrupted-revised','interrupted-correction','flaky',...Object.keys(after)]){
+   reset(mode==='interrupted-revised'?'approve':mode);
    const marker=path.join(temp,randomUUID());
    const script="const fs=require('node:fs');fs.appendFileSync(process.argv[1],'x');if(fs.statSync(process.argv[1]).size<=2)process.exit(1)";
-   const state=fixture({...baseBrief,platform,limits:{correctionRounds:mode==='flaky'?1:2},
+   const state=fixture({...baseBrief,platform,limits:{correctionRounds:mode==='flaky'?1:['note','wanted'].includes(mode)?3:2},
     checks:mode==='flaky'?[{name:'probe',argv:[process.execPath,'-e',script,marker]}]:baseBrief.checks,
     github:{repository:'owner/repo',branch:'feature/task',pr:7,requiredChecks:[]},watch:['file','--path',path.join(repo,'README')]});
    const dir=path.join(storage,state.id),file=path.join(dir,'state.json');
@@ -360,8 +366,25 @@ for(const platform of ['codex','claude']){
     Object.assign(state,{status:'needs-recovery',implemented:false,currentHead:head,next:'implement',
      active:{id:randomUUID(),phase:'implement',head,workerLaunched:true},preset:{posted:true,plan:{sources:{}},rounds:0}});
    }
+   if(mode==='interrupted-revised'){
+    // A review left a finding, and the next worker was killed. The owner only raises the limit before the recovery.
+    state.brief.objective='Treat as a note';
+    Object.assign(state,{status:'needs-recovery',next:'implement',corrections:1,feedback:'F1 is open',active:{id:randomUUID(),phase:'implement',head:implementation,correction:'independent',workerLaunched:true}});
+    Object.assign(state.preset,{ledger:[{id:'F1',status:'open',evidence:'wrong-output Missing output'}],review:{head:implementation,revision:1,round:1,body:'F1',blocked:true}});
+   }
    fs.writeFileSync(path.join(dir,'issue.json'),'{}');
    fs.writeFileSync(file,JSON.stringify(state));
+   if(mode==='interrupted-revised'){
+    const brief=path.join(dir,'updated.json'),log=console.log;
+    fs.writeFileSync(brief,JSON.stringify({...state.brief,limits:{...state.brief.limits,correctionRounds:4}}));
+    try{console.log=()=>{};await runtime.main(['revise',state.id,'--brief',brief,'--authorize']);}finally{console.log=log;}
+    await runtime.main(['recover',state.id,'--reconciled']);
+    assert.ok(JSON.parse(fs.readFileSync(file)).preset.revised);
+    const result=await runtime.run(state.id),roles=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(line=>JSON.parse(line).role);
+    // The coordinator has approved the commit with the new brief in front of it. So a review comes next, and no worker.
+    assert.deepEqual([roles,result.status,result.corrections],[['coordinator','reviewer','acceptance'],'completed',1],result.error||result.decisions);
+    continue;
+   }
    if(mode==='interrupted')await runtime.main(['recover',state.id,'--reconciled']);
    let result=await runtime.run(state.id);
    if(mode==='interrupted'){
@@ -398,41 +421,56 @@ for(const platform of ['codex','claude']){
     // The worker changed nothing twice, and a fresh reviewer judged that each time. Then somebody else has to decide.
     assert.match(result.decisions,/^Reviewer and worker do not agree.*Missing output.*Worker: Implemented no-op/);
     const brief=path.join(dir,'updated.json'),log=console.log;
-    fs.writeFileSync(brief,JSON.stringify({...state.brief,objective:mode==='settled'?'Treat as a note':'Still fix the output'}));
+    fs.writeFileSync(brief,JSON.stringify(mode==='raised'?{...state.brief,limits:{...state.brief.limits,correctionRounds:3}}:mode==='wanted'?{...state.brief,decisions:[...state.brief.decisions,'Also print the name']}:
+     {...state.brief,objective:mode==='open'?'Still fix the output':'Treat as a note'}));
     try{
      console.log=()=>{};
      await runtime.main(['revise',state.id,'--brief',brief,'--authorize']);
      await runtime.main(['resume',state.id]);
     }finally{console.log=log;}
     result=JSON.parse(fs.readFileSync(file));
-    assert.equal(result.corrections,2);
+    assert.equal(result.corrections,after[mode].includes('implementer')?3:2);
    }
    const turns=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);
    // The coordinator settles the repeated finding once, before anybody is asked. The reviewer gets the worker's answer, the decision and the revised brief.
    if(mode!=='flaky'){
-    assert.deepEqual(turns.map(row=>row.role),['reviewer','implementer','reviewer','coordinator','implementer','reviewer','reviewer',...mode==='open'?[]:['acceptance']],result.error);
+    assert.deepEqual(turns.map(row=>row.role),['reviewer','implementer','reviewer','coordinator','implementer','reviewer',...after[mode]],result.error);
     assert.doesNotMatch(turns[0].input,/The worker made no new commit/);
     assert.match(turns[2].input,/The worker made no new commit since the last review and answers.*"answer":"Implemented no-op fixture/s);
     assert.match(turns[3].input,/did not settle what is in "open"|did not settle what is in \\"open\\"/);
     assert.match(turns[5].input,/The coordinator of this issue has decided about an open finding/);
    }else assert.deepEqual(turns.map(row=>row.role),['reviewer','implementer','reviewer','acceptance'],result.error);
+   const [next,worker]=turns.slice(6);
+   if(after[mode]?.[0]==='coordinator')assert.match(next.input,mode==='wanted'?/"changes":\{"decisions":\{"removed":\[\],"added":\["Also print the name"\]\}\}/:/"changes":\{"objective":\{"removed":\["Fixture"\],"added":\["Treat as a note"\]\}\}/);
    if(mode==='open'){
     assert.match(turns.at(-1).input,/Still fix the output/);
     assert.equal(result.status,'blocked');
     assert.match(result.error,/2 used, limit 2/);
+   }else if(after[mode]?.includes('implementer')){
+    // The worker gets the new brief and the findings, and its result is reviewed.
+    const given=mode==='wanted'?worker:next;
+    assert.match(given.input,mode==='wanted'?/Also print the name/:/"correctionRounds":3/);
+    assert.match(given.input,/Missing output/);
+    assert.equal(result.status,'blocked');
+    assert.match(result.decisions,/3 used, limit 3/);
+    assert.equal(result.preset.revised,undefined);
    }else assert.equal(result.accepted.head,implementation);
   }
  });
  await test(platform+' tells workers which long checks CX runs itself and when their step ends',async()=>{
   const state=fixture({...baseBrief,platform,checks:[{name:'web',argv:['true']},{name:'quick',argv:['true']}],limits:{actionSeconds:1800}}),context={head};
-  assert.doesNotMatch(workflow.prompt(state,'implementer',context),/Do not run them in full/);
+  // Nobody knows yet how long they take.
+  const first=workflow.prompt(state,'implementer',context);
+  assert.match(first,/CX runs every check of the brief itself on your commit, right after you, and only its own results count\. Do not run them in full as well\. Run the tests that belong to what you change/);
+  assert.doesNotMatch(first+workflow.prompt(fixture({...baseBrief,platform,checks:[]}),'implementer',context),/least of all/);
+  assert.doesNotMatch(workflow.prompt(fixture({...baseBrief,platform,checks:[]}),'implementer',context),/CX runs every check/);
   state.checkTimes={web:460000,quick:2000};
   const worker=workflow.prompt(state,'implementer',context),reviewer=workflow.prompt(state,'reviewer',context);
-  assert.match(worker,/CX runs these checks itself on your commit, right after you: "web" \(8 min\)\. Do not run them in full/);
+  assert.match(worker,/Do not run them in full as well, least of all "web" \(8 min\)\. Run the tests/);
   assert.match(worker,/CX ends this step after 30 minutes/);
   assert.match(reviewer,/CX has run these checks on this commit already.*"web" \(8 min\)/);
   assert.doesNotMatch(worker+reviewer,/"quick" \(/);
-  assert.doesNotMatch(workflow.prompt(state,'coordinator',context)+workflow.prompt(state,'acceptance',context),/Do not run them in full/);
+  assert.doesNotMatch(workflow.prompt(state,'coordinator',context)+workflow.prompt(state,'acceptance',context),/Do not run them in full|CX runs every check/);
  });
  await test(platform+' settles a standstill once, also after an interruption, and only calls something a disagreement that the worker has seen',async()=>{
   const {standstill,standstillQuestion,disagreement}=workflow,tip=git(['-C',repo,'rev-parse','HEAD']);
@@ -526,8 +564,59 @@ for(const platform of ['codex','claude']){
   assert.equal(recovered.corrections,1);
   assert.equal(recovered.next,'review');
   assert.equal(recovered.active,null);
+  await workflow.main(['recover',state.id,'--reconciled']);
+  assert.equal(JSON.parse(fs.readFileSync(file)).corrections,1,'The round comes back once');
+ });
+ await test(platform+' returns the round of a worker without a commit only once, also if the review waits for GitHub',async()=>{
+  const tip=git(['rev-parse','HEAD']),base=git(['commit-tree',tip+'^{tree}','-m','Base']),ids=[];
+  const state=Object.assign(fixture({...baseBrief,platform}),{base,implemented:true,corrections:3,feedback:'',checks:[{name:'node',head:tip,code:0}],
+   preset:{posted:true,plan:{sources:{}},rounds:2,roundStartHead:tip,work:'w1',review:{head:tip,revision:1,round:1,failedChecks:['node']}}});
+  state.active={id:randomUUID(),phase:'review',head:tip};
+  fs.writeFileSync(path.join(storage,state.id,'issue.json'),'{}');
+  const backend={publishRound:async()=>({checks:{required:[],successful:false}}),postReview:async()=>{}};
+  for(let look=0;look<3;look++){
+   assert.equal((await workflow.reviewIssue(state,backend,tip,undefined,async(_,role)=>{ids.push(role);return {head:tip,summary:'Fine',findings:[],notes:[]};})).action,'wait');
+   assert.equal(state.corrections,2);
+  }
+  assert.deepEqual(ids,['reviewer']);
  });
 }
+await test('a new brief sends only work to a worker that no review, answer or other check can settle',async()=>{
+ const {workAfterRevision,reviseState}=workflow,tip=git(['rev-parse','HEAD']),base=git(['commit-tree',tip+'^{tree}','-m','Base']),older=git(['commit-tree',tip+'^{tree}','-p',base,'-m','Older']);
+ const checks=[{name:'node',argv:['true']},{name:'e2e',argv:['false']}];
+ const make=(preset={},more={})=>Object.assign(fixture({...baseBrief,checks,limits:{correctionRounds:5}}),{base,implemented:true,status:'paused',corrections:1,coordinator:randomUUID(),feedback:'F1 is open',report:'The finding is wrong',
+  preset:{posted:true,plan:{sources:{}},rounds:2,ledger:[{id:'F1',status:'open',evidence:'failing-test e2e'}],review:{head:tip,round:2,revision:1,body:'F1',blocked:true},...preset}},more);
+ const revise=(state,change,options)=>reviseState(state,{...structuredClone(state.brief),...change},options),raise={limits:{correctionRounds:6}},words={decisions:[...baseBrief.decisions,'Print the name']};
+ const asked=[],weigh=(state,answer)=>workAfterRevision(state,tip,undefined,async(_,role,context)=>{assert.equal(role,'coordinator');asked.push(context);return {head:tip,summary:'Weighed',feedback:'Do it',...answer};});
+ const nobody=state=>workAfterRevision(state,tip,undefined,()=>assert.fail('asked'));
+ // Only the limit is new, and the last review of this work has an open finding.
+ let state=make();revise(state,raise);assert.equal((await nobody(state)).action,'revise');
+ // A worker has answered without a commit, or committed. No reviewer has seen that yet.
+ for(const preset of [{rounds:3},{review:{head:older,round:2,body:'F1',blocked:true},rounds:3}]){
+  state=make(preset);revise(state,raise);assert.equal(await nobody(state),undefined);assert.equal(state.preset.revised,undefined);
+ }
+ // The change can be just what settles the finding: another check, one that is left out, other files, or more time for a check that had too little.
+ state=make();revise(state,{checks:checks.slice(0,1),decisions:[...baseBrief.decisions,'Left out: e2e']},{words:false});assert.equal(await nobody(state),undefined);
+ state=make();revise(state,{approvedSensitivePaths:['auth.js']});assert.equal(await nobody(state),undefined);
+ state=make({},{lastFailures:[{name:'e2e',head:tip,timedOut:true}]});revise(state,{limits:{correctionRounds:5,checkSeconds:3600}});assert.equal(await nobody(state),undefined);
+ // Two briefs before the worker starts. The coordinator hears about both changes, also if the second one is only a limit.
+ for(const [second,keys] of [[raise,['decisions']],[{constraints:['Keep it short']},['constraints','decisions']]]){
+  state=make();revise(state,words);assert.equal((await weigh(state,{action:'revise'})).feedback,'Do it\n\nF1 is open');
+  revise(state,second);assert.equal((await weigh(state,{action:'revise'})).action,'revise');
+  assert.deepEqual(Object.keys(asked.at(-1).changes).sort(),keys);assert.deepEqual(asked.at(-1).changes.decisions,{removed:[],added:['Print the name']});
+ }
+ assert.equal(await weigh(state,{action:'wait'}),undefined);assert.equal(state.preset.revised,undefined);
+ // It knows whether the findings are older than the work.
+ state=make();revise(state,words);await weigh(state,{action:'wait'});
+ assert.equal(asked.at(-1).reviewedHead,tip);assert.doesNotMatch(asked.at(-1).instruction,/Nobody has reviewed/);
+ for(const [preset,head] of [[{rounds:3},tip],[{review:{head:older,round:2,blocked:true},rounds:3},older],[{review:undefined},null]]){
+  state=make(preset);revise(state,words);await weigh(state,{action:'wait'});
+  assert.equal(asked.at(-1).reviewedHead,head);assert.match(asked.at(-1).instruction,/Nobody has reviewed this commit and the last "report" yet.*check that before you count such a finding/);
+ }
+ // Two assignments for the next step arrive there.
+ const assignments=[{name:'one'},{name:'two'}];
+ state=make();revise(state,words);assert.deepEqual((await weigh(state,{action:'revise',assignments})).assignments,assignments);
+});
 await test('duplicate delivery ignores observation time, same-head CI attempts differ',async()=>{
  const state=fixture();const event={source:'github',target:'pr:1',event:'ci',data:{sha:head,generation:'1',status:'done'},time:'a'};
  assert.equal(workflow.enqueue(state,event),true);assert.equal(workflow.enqueue(state,{...event,time:'b'}),false);
@@ -1833,6 +1922,10 @@ await test('another tier keeps approvals and continues only what stopped at a li
  assert.equal(takeTier(working,'standard'),false);assert.equal(takeTier(working,undefined),false);assert.equal(takeTier(working,'extended'),true);
  assert.deepEqual([working.tier,working.revision,working.accepted,working.checkPasses.length,working.longestStep],['extended',4,{head},1,7200]);
  takeTier(working,'marathon');takeTier(working,'standard');assert.equal(working.longestStep,14400);
+ // The same for a brief with less time. Without other limits, nothing is noted.
+ const shorter=make({actionSeconds:3000},{status:'paused'}),shorten=limits=>workflow.reviseState(shorter,{...structuredClone(shorter.brief),limits:{...shorter.brief.limits,...limits}});
+ shorten({actionSeconds:3000});assert.equal(shorter.longestStep,undefined);
+ shorten({actionSeconds:600});shorten({actionSeconds:900});assert.equal(shorter.longestStep,3000);
  // Only a limit is lifted, never a question. The words alone are not enough either.
  const blocked=(error,values={},limits={correctionRounds:10})=>make(limits,{status:'blocked',error,preset:plan(10,'preset'),corrections:0,...values});
  for(const [state,extended,marathon] of [
@@ -1856,7 +1949,7 @@ await test('another tier keeps approvals and continues only what stopped at a li
   [blocked('Which colour should it have?'),false,false],
   [blocked('PR catch-up limit reached after 10 updates.',{github:{catchUps:10,merge:{commit:'c'}}}),false,false],
  ])assert.deepEqual([goesOnWith(state,'extended'),goesOnWith(state,'marathon')],[extended,marathon],state.error||state.decisions);
- // What stands still goes on with a new review of the same commit. A question stays, and later work uses the new limits.
+ // What stands still goes on with the same commit. A question stays, and later work uses the new limits.
  const put=state=>{fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(state));return state.id;};
  const read=id=>JSON.parse(fs.readFileSync(path.join(storage,id,'state.json'),'utf8'));
  const stopped=put(blocked('Correction round limit reached (10 used, limit 10).',{corrections:10}));

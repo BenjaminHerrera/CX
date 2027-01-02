@@ -358,7 +358,7 @@ clock are simulated by `tests/fixtures/queue`. If a queue stops for a new reason
 first. With the argument `machines`, GitHub gives some checks no machine for a while.
 `CX_QUEUE_TEST_KEEP=1` keeps its folder. It needs `curl`.
 
-Run `node tests/workflow.cjs`, `node tests/workflow-github.cjs` and `node tests/watch.cjs`. `node tests/workflow.cjs WORDS` runs only the tests whose name contains the words. Use `CX_NATIVE_WORKFLOW=1 node tests/workflow-native.cjs` for real Codex and Claude loopback event-to-action checks. Set `CX_TEST_TMP` to an executable temporary directory if `/tmp` is mounted noexec. No subscription login or dependency installation is involved.
+Run `node tests/workflow.cjs`, `node tests/workflow-github.cjs` and `node tests/watch.cjs`. `node tests/workflow.cjs WORDS` runs only the tests whose name contains the words, and so does `node tests/workflow-github.cjs WORDS`. Use `CX_NATIVE_WORKFLOW=1 node tests/workflow-native.cjs` for real Codex and Claude loopback event-to-action checks. Set `CX_TEST_TMP` to an executable temporary directory if `/tmp` is mounted noexec. No subscription login or dependency installation is involved.
 
 `node tests/workflow-sessions-integration.cjs` retains its 27 integration checks
 and then runs three joint watcher/consumer interruption checks. The latter also

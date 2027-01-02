@@ -66,6 +66,8 @@ MARK = dict(working='🟢', asking='🟡', open='🔵', closed='⚪', archived='
 DISCORD_EPOCH = 1420070400000
 IMAGES = {'image/png', 'image/jpeg', 'image/gif', 'image/webp'}
 AGENTS = dict(codex='Codex', claude='Claude')
+ENDED = 'completed', 'cancelled', 'failed'  # States of a workflow
+MANY = 5  # More issues than this that nobody has seen at work are not announced one by one.
 
 
 def sent_at(snowflake):
@@ -172,9 +174,19 @@ def unattended(agent, start):
     return source == 'exec' or isinstance(source, dict) and 'subagent' in source
 
 
-def native_worktrees(home, keys, roots):
-    """Read just the starting directory. A later cd says nothing about membership."""
+def native_worktrees(home, keys, roots, compressed):
+    """Read just the starting directory. A later cd says nothing about membership.
+
+    compressed: where Codex conversations without a terminal began. The history
+    helper reads those files, because Python here may not know their format.
+    """
     result, seen = {}, set()
+
+    def member(key, cwd):
+        path = Path(cwd)
+        if path.name == 'worktree' and UUID.fullmatch(path.parent.name) and path.parent.parent in roots:
+            result[key] = path.parent.name
+
     for agent, patterns in [('codex', ('sessions/*/*/*/*.jsonl', 'archived_sessions/*.jsonl')),
                             ('claude', ('projects/*/*.jsonl',))]:
         directory = home / 'history' / agent
@@ -214,10 +226,12 @@ def native_worktrees(home, keys, roots):
                                 break
                             start, cwd = record, record['cwd']
                         if isinstance(cwd, str) and unattended(agent, start):
-                            path = Path(cwd)
-                            if path.name == 'worktree' and UUID.fullmatch(path.parent.name) and path.parent.parent in roots:
-                                result[key] = path.parent.name
+                            member(key, cwd)
                         break
+    for identity, cwd in compressed.items():
+        key = 'codex', identity
+        if key in keys and key not in seen and isinstance(cwd, str):
+            member(key, cwd)
     return result
 
 
@@ -255,7 +269,7 @@ def stored_workflows(env_home, roots):
                     continue
 
 
-def workflow_membership(home, environment, stores, keys):
+def workflow_membership(home, environment, stores, keys, compressed):
     """Join exact participants and original worktrees to host-authorized project stores."""
     workflows, participants, recorded = {}, {}, set()
     contexts = {hashlib.sha256(os.fsencode(home) + b'\0' + os.fsencode(store)).hexdigest(): store
@@ -305,7 +319,7 @@ def workflow_membership(home, environment, stores, keys):
     # A finished workflow has recorded its participants. Anyone else in its folder
     # is a user. The folder counts while the workflow runs, because a new worker can
     # be missing for a moment, and after a cleanup, when the records are gone.
-    for key, wid in native_worktrees(home, keys - participants.keys(), roots).items():
+    for key, wid in native_worktrees(home, keys - participants.keys(), roots, compressed).items():
         if wid not in recorded or workflows[wid]['active']:
             participants[key] = wid
     for agent, identity in displayed_claims(home, keys):
@@ -513,10 +527,15 @@ def read_terminal_rows(stream, agent, identity, start, end, stamp, append, floor
                 stamp=stamp, offset=offset, questions=questions, resolved=resolved, reset=reset, tokens=tokens)
 
 
+def moment(value):
+    """Seconds since 1970, or 0 for a time that cannot be read."""
+    with contextlib.suppress(TypeError, ValueError, AttributeError, OverflowError):
+        return datetime.datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
+    return 0
+
+
 def recent(value, days=3):
-    with contextlib.suppress(TypeError, ValueError):
-        return time.time() - datetime.datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp() < days * 86400
-    return False
+    return time.time() - moment(value) < days * 86400
 
 
 def shown_files(question, secrets):
@@ -540,6 +559,20 @@ def cut_question(words, limit, identity):
     if len(shown) <= limit:
         return shown
     return shown[:limit].rstrip('\\') + f'…\n-# The question is longer. Read all of it with `cx workflows status {identity}` on your computer.'
+
+
+def work_lines(secrets, work, workflows=(), scheduled=0):
+    """The list of what still runs in the background. work: pairs of a name and a start time."""
+    lines = []
+    for name, since in work[:5]:
+        name = text.escape(text.plain(redact(name or 'Background task', secrets), 90))
+        lines.append(f'• {name}' + (f' · started <t:{int(since)}:R>' if since else ''))
+    if len(work) > 5:
+        lines.append(f'• and {len(work) - 5} more')
+    lines += ['• 🤖 ' + text.escape(text.plain(redact(task, secrets), 90)) for task in workflows[:5]]
+    if scheduled:
+        lines.append(f'• ⏰ {scheduled} scheduled prompt' + ('s' if scheduled != 1 else ''))
+    return lines
 
 
 def workflow_words(item):
@@ -573,6 +606,7 @@ class Store:
         self.state.setdefault('channels', {})
         self.state.setdefault('threads', {})
         self.state.setdefault('workflows', {})
+        self.state.setdefault('looks', {})  # Project: when the bot last got its workflows
         self.state.setdefault('timers', {})  # 'CLI:conversation': timers. They outlive the channel.
 
     def load(self, name):
@@ -1762,16 +1796,7 @@ class Talk:
         driver, lines = self.driver, []
         if driver:
             self.context = driver.context or self.context
-            work = driver.work()
-            for name, since in work[:5]:
-                name = text.escape(text.plain(redact(name or 'Background task', self.bot.secrets), 90))
-                lines.append(f'• {name}' + (f' · started <t:{int(since)}:R>' if since else ''))
-            if len(work) > 5:
-                lines.append(f'• and {len(work) - 5} more')
-            if not self.started:
-                lines += ['• 🤖 ' + text.escape(text.plain(redact(task, self.bot.secrets), 90)) for task in driver.workflows[:5]]
-                if driver.scheduled:
-                    lines.append(f'• ⏰ {driver.scheduled} scheduled prompt' + ('s' if driver.scheduled != 1 else ''))
+            lines += work_lines(self.bot.secrets, driver.work(), *(() if self.started else (driver.workflows, driver.scheduled)))
             if lines:
                 lines.insert(0, '🔄 **Running in the background**' if self.started else '🔄 **Still running in the background**')
         record = self.record
@@ -2167,7 +2192,7 @@ class Bot:
                      if r.get('id') and self.allowed(r['project'])
                      and (not r.get('new') or time.time() - r.get('used', 0) >= 300)]
             try:
-                snapshot = await self._history_locked('list', includeInternal=True, checkAbsent=check)
+                snapshot = await self._history_locked('list', includeInternal=True, checkAbsent=check, compressedStarts=True)
                 found = snapshot.get('rows')
                 if not isinstance(found, list) or any(not isinstance(row, dict) or row.get('agent') not in AGENTS
                                                      or not UUID.fullmatch(str(row.get('id')))
@@ -2184,7 +2209,7 @@ class Bot:
                 self.retry_at = 0
                 return
             keys = {(item['agent'], item['id']) for item in found}
-            membership = await asyncio.to_thread(workflow_membership, self.data_home, self.environment, stores, keys)
+            membership = await asyncio.to_thread(workflow_membership, self.data_home, self.environment, stores, keys, snapshot.get('starts') or {})
         rows, reasons, unadded = [], collections.Counter(), collections.Counter()
         ran = launches(self.data_home / 'conversations')
         # Count ordinary conversations even in hidden projects. Visibility
@@ -2965,7 +2990,7 @@ class Bot:
                                      components=part.get('components', []), silent=not part.get('question'),
                                      receipt=part)
             if 'activity' in part:
-                record['computer'] = dict(message=posted['id'], at=part['activity'])
+                record['computer'] = dict(message=posted['id'], at=part['activity'], work=part.get('work', ''))
             queue.pop(0)
             if not queue:
                 record.pop('copies', None)
@@ -2975,22 +3000,24 @@ class Bot:
     def computer_words(at):
         return f'💻 **Open on your computer** · Last activity <t:{at}:R>' if at is not None else '💻 Computer session ended.'
 
-    async def computer_status(self, channel, record, at=None):
+    async def computer_status(self, channel, record, at=None, work=''):
+        """work: what runs in the background there, as far as it is known."""
         card = record.get('computer')
-        if (not card and at is None) or (card and card['at'] == at):
+        changed = card and card.get('work', '') != work
+        if (not card and at is None) or (card and card['at'] == at and not changed):
             return
-        if card and at is not None and time.time() - card.get('edited', 0) < 60:
+        if card and at is not None and not changed and time.time() - card.get('edited', 0) < 60:
             return
-        words = self.computer_words(at)
+        words = self.computer_words(at) + work
         if card:
             updated = await self.edit(channel, card['message'], words)
             if not updated or at is None:
                 record.pop('computer')
             else:
-                card.update(at=at, edited=time.time())
+                card.update(at=at, edited=time.time(), work=work)
             self.store.save()
         if at is not None and 'computer' not in record:
-            record['copies'] = [dict(content=words, activity=at)]
+            record['copies'] = [dict(content=words, activity=at, work=work)]
             await self.drain_computer(channel, record)
 
     async def follow(self, channel, record, owner, found):
@@ -3017,18 +3044,23 @@ class Bot:
                     record['tail'] = dict(stamp=page['stamp'], offset=page['offset'])
                 return
         await self.drain_computer(channel, record, page, live=True)
+        work = ''
+        if record['agent'] == 'claude':  # Codex reports this only to a session that is joined.
+            tasks, scheduled = await asyncio.to_thread(sessions.claude_work, self.data_home, found, record)
+            if lines := work_lines(self.secrets, [task[1:] for task in tasks], scheduled=scheduled):
+                work = '\n'.join(['', '🔄 **Running in the background**', *lines])
         if not page:
             if 'computer' in record and 'tail' in record:
                 # Flush a throttled update even if the file has gone quiet.
-                await self.computer_status(channel, record, int(record['tail']['stamp'][3] / 1e9))
+                await self.computer_status(channel, record, int(record['tail']['stamp'][3] / 1e9), work)
             elif owner == 'active' and 'computer' not in record:
                 opened = ConversationFile(self.data_home, record['agent'], record['id']).read().get('opened')
-                await self.computer_status(channel, record, int(opened or record['used']))
+                await self.computer_status(channel, record, int(opened or record['used']), work)
             return
         since = record.get('shown', record.get('used', 0))
-        await self.deliver_page(channel, record, page, since)
+        await self.deliver_page(channel, record, page, since, work=work)
 
-    async def deliver_page(self, channel, record, page, since=None, header=None):
+    async def deliver_page(self, channel, record, page, since=None, header=None, work=''):
         opening = header is not None
         if opening and record['agent'] == 'claude':
             await self.claude_questions(record, launches(self.data_home / 'conversations'), page)
@@ -3043,7 +3075,7 @@ class Bot:
             # status. A failed header or status must not strand older rows.
             copies.extend([header, dict(content=self.computer_words(int(changed)), activity=int(changed))])
         else:
-            await self.computer_status(channel, record, int(changed))
+            await self.computer_status(channel, record, int(changed), work)
         seen = record.setdefault('mirrored', [])
         known = {key[0] for key in seen + record.get('checkpoint', [])}
         notified = record.setdefault('notified', [])
@@ -3929,7 +3961,8 @@ class Bot:
                 if talk.joined:
                     await driver.verify()
                 try:
-                    settings = await driver.model_settings()
+                    # Each look into an open Claude Code session leaves lines in the terminal.
+                    settings = value and driver.known_settings or await driver.model_settings()
                     page = 0
                     confirmed = False
                     if value:
@@ -4370,7 +4403,7 @@ class Bot:
         self.rows = [row for row in self.rows if (row['agent'], row['id']) not in removed]
         await self.removed_items(keys={(row['agent'], row['id']) for row in self.rows})
         self.menu_changed()
-        await act.reply('🗑️ Deleted. ' + ' '.join(plan['warnings']))
+        await act.reply('🗑️ Deleted. ' + ' '.join(plan['warnings'] + result.get('left', [])))
 
     async def on_remove(self, act, channel):
         talk = self.talks.get(channel)
@@ -4810,21 +4843,38 @@ class Bot:
 
     async def poll_workflows(self):
         """One card per workflow. It is edited in place and notifies at the end."""
-        items = []
-        for project in self.projects():
-            code, output, _ = await self.run('workflows', 'list', project['path'], '--json', timeout=60)
+        items, paths, looks = [], [project['path'] for project in self.projects()], self.store.state['looks']
+        now = {path: looks[path] for path in paths if path in looks}
+        for path in paths:
+            began = time.time()
+            code, output, _ = await self.run('workflows', 'list', path, '--json', timeout=60)
             if not code:
                 with contextlib.suppress(ValueError):
                     value = json.loads(output)
                     found = value.get('workflows', []) if isinstance(value, dict) else value
-                    items += [dict(item, path=project['path']) for item in found if isinstance(item, dict) and item.get('id')]
+                    items += [dict(item, path=path) for item in found if isinstance(item, dict) and item.get('id')]
+                    now[path] = max(began, looks.get(path, 0))  # A clock that was set back must not make old ones new.
         self.workflows = items
         looked_after, saved = await asyncio.to_thread(self.supervised), await asyncio.to_thread(self.saved_answers)
-        cards = self.store.state['workflows']
+        cards, unseen = self.store.state['workflows'], []
         for item in items:
-            queue = item['id'] if item['id'] in looked_after else item.get('batch')
-            item['supervised'] = queue in looked_after
-            item['asker'] = looked_after.get(queue)
+            # A short issue can start and end between two looks, so no look has seen it at work. Every other one without a card is
+            # old: from before the first look or from another store. Its last change can be new, for example after a cleanup or a
+            # deletion, but never its start.
+            if (item['id'] not in cards and item.get('state') in ('completed', 'failed') and recent(item.get('updated')) and item['path'] in looks
+                    and isinstance(item.get('elapsedSeconds'), int) and moment(item['updated']) - item['elapsedSeconds'] >= looks[item['path']]):
+                cards[item['id']] = dict(channel=None, message=None)
+                unseen.append(cards[item['id']])
+        if len(unseen) > MANY:  # The bot was off for long. The cards say enough.
+            for card in unseen:
+                card['quiet'] = True
+        self.store.state['looks'] = now
+        self.store.save()  # Decided once, before the first message.
+        for item in items:
+            # A workflow and its batch can both have a queue. One that is over must not hide the one that looks after it now.
+            queue = max((looked_after[key] for key in (item['id'], item.get('batch')) if key in looked_after), key=lambda record: bool(record.get('active')), default={})
+            item['supervised'] = bool(queue.get('active'))
+            item['asker'] = queue.get('session') if item['supervised'] or item.get('state') in ENDED else None  # The last issue can end together with its queue.
             item['waitsFor'] = saved.get((item['id'], (item.get('question') or {}).get('id')))
             card = cards.get(item['id'])
             if card is None:
@@ -4841,14 +4891,16 @@ class Bot:
         self.store.save()
 
     def supervised(self):
-        """The batches and workflows of active queues. Their supervisor answers, recovers, and asks the owner only if it has to."""
+        """The queues, by their batches and workflows. The supervisor of an active one answers, recovers, and asks the owner only if it has to."""
         with contextlib.suppress(supervisor.Problem, OSError):
-            return {identity: record.get('session') for record in supervisor.Store(self.data_home).queues().values() if record and record.get('active') for identity in (record['id'], *(record.get('workflows') or []))}
+            records = [record for record in supervisor.Store(self.data_home).queues().values() if isinstance(record, dict) and isinstance(record.get('id'), str)]
+            return {identity: record for record in sorted(records, key=lambda record: bool(record.get('active')))
+                    for identity in (record['id'], *(record['workflows'] if isinstance(record.get('workflows'), list) else ())) if isinstance(identity, str)}
         return {}
 
     def saved_answers(self):
         """What the saved answers of active queues still wait for, by workflow and question."""
-        with contextlib.suppress(supervisor.Problem, OSError):
+        with contextlib.suppress(supervisor.Problem, OSError, AttributeError, KeyError, TypeError):  # Without them, a card only says less.
             return {(held.get('workflow'), held['question']): held['after'] for record in supervisor.Store(self.data_home).queues().values() if record and record.get('active')
                     for held in (record.get('held') or {}).values() if not held.get('given')}
         return {}
@@ -4882,7 +4934,7 @@ class Bot:
 
     async def draw_workflow(self, item, card):
         state = item['state']
-        finished = state in ('completed', 'cancelled', 'failed')
+        finished = state in ENDED
         # Between an answer and the next step, the saved state is "paused" for a moment, or until the batch has a place.
         answered = item.get('queued') or item.get('revised') or state == 'paused' and time.time() - card.get('answered', 0) < 120
         stuck = not item.get('queued') and bool(item.get('nextCommand')) or not answered and state in ('interrupted', 'needs-recovery', 'blocked', 'waiting-for-user', 'paused', 'stale')
@@ -4936,12 +4988,13 @@ class Bot:
         if not card.get('message'):
             channel = await self.board()
             card.update(channel=channel, message=(await self.post(channel, '', embeds=[embed], components=controls, silent=True))['id'])
+            self.store.save()
         # Each question has its own number, so the next one is news again.
         news = f"question {question['id']}" if question else state
         if card.get('asked') and card.get('told') != news:
             await self.close_question(card)
         # In a queue, most of this is over within minutes. Only its supervisor knows when the owner is needed.
-        if (finished or stuck and not item.get('supervised')) and card.get('told') != news:
+        if (finished and not card.get('quiet') or stuck and not item.get('supervised')) and card.get('told') != news:
             # Tell it where the work was asked for. The card itself never notifies.
             asker = self.asked_in(item.get('asker'))  # A queue reports there and here.
             origin = card.get('origin') if card.get('origin') in self.store.state['channels'] else asker or card['channel']
@@ -4955,6 +5008,7 @@ class Bot:
             card['told'] = news
             card['notice'] = posted[0]['message'] if posted else None
         card.update(shown=key, ended=finished)
+        self.store.save()  # A stop before the next card must not repeat this message.
 
     async def origin(self, path):
         """The GitHub address of a project, for links."""
@@ -5082,7 +5136,7 @@ class Bot:
     async def tell_update(self):
         """Once after each update, and once after one that failed without anybody at the computer."""
         before, state, asked = self.store.state.get('version'), cx_update.settings(self.data_home), self.store.state.get('update_asked')
-        failed = state.get('failed') or {}
+        failed, request = state.get('failed') or {}, asked
         words, saved = None, dict(update_asked=None)
         if self.version and before != self.version:
             if before and self.store.state.get('update_told') != self.version:
@@ -5099,6 +5153,8 @@ class Bot:
                      + text.escape(text.plain(redact(str(failed.get('reason')), self.secrets), 400))
                      + ('\nTo try it again, send `/update`.' if failed.get('last') or failed.get('asked') else '\nIt tries again tomorrow.'))
             saved['update_failed'] = failed['at']
+            if asked and not (failed.get('asked') and failed['at'] >= asked['at']):  # Another update than the one that somebody waits for now
+                saved['update_asked'], asked = asked, None
         elif asked and time.time() - asked['at'] > UPDATE_STARTS and not await asyncio.to_thread(cx_update.busy):
             # It notes each failure, so somebody stopped it, or the computer restarted.
             words = f'⚠️ **The installation of CX {asked["version"]} was interrupted.** The old version stays in use. To try it again, send `/update`.'
@@ -5106,6 +5162,8 @@ class Bot:
             return
         if words and not await self.announce((asked or {}).get('channel'), words):
             return  # The next look tries it again.
+        if self.store.state.get('update_asked') is not request:  # Somebody asked while this was posted.
+            saved.pop('update_asked')
         self.store.state.update(saved)
         self.store.save()
 
@@ -5420,10 +5478,10 @@ class Bot:
 
     async def look_loop(self):
         await self.ready.wait()
-        previous, due = {}, time.monotonic() + LOOK
+        previous, due, said = {}, time.monotonic() + LOOK, None
         while True:
             await asyncio.sleep(1)
-            with contextlib.suppress(OSError):
+            try:
                 self.sync_changes()
                 changed = await asyncio.to_thread(claude.changes, self.data_home, process_start)
                 if time.monotonic() >= due:
@@ -5433,6 +5491,12 @@ class Bot:
                 elif changed != previous:
                     await self.look_for_work(background=True, claude_only=True)
                 previous = changed
+            except OSError:
+                pass
+            except Exception as error:  # A damaged file must not end the bot, and not fill its log.
+                if type(error) is not said:
+                    self.log(f'work on the computer not looked at: {type(error).__name__}')
+                said = type(error)
 
     def activity(self):
         """(status, words) for the line under the bot's name. It never contains titles."""
@@ -5476,13 +5540,15 @@ class Bot:
         while True:
             try:
                 await self.poll_workflows()
-            except (DriverError, DiscordError, RateLimited, Uncertain, ConnectionError, OSError) as error:
-                self.log(f'workflows not updated: {redact(str(error), self.secrets)}')
+            except Fatal:
+                raise
+            except Exception as error:  # A damaged file must not end the bot.
+                self.log(f'workflows not updated: {type(error).__name__}: {redact(str(error), self.secrets)}')
             try:
                 # A restart of the computer also ended the supervisor. A card that fails must not keep it away.
                 await asyncio.to_thread(supervisor.ensure, self.data_home, self.cx)
-            except (supervisor.Problem, OSError) as error:
-                self.log(f'supervisor not started: {redact(str(error), self.secrets)}')
+            except Exception as error:
+                self.log(f'supervisor not started: {type(error).__name__}: {redact(str(error), self.secrets)}')
             self.workflows_due.clear()
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self.workflows_due.wait(), 10 if any(item.get('running') for item in self.workflows) else 45)

@@ -57,13 +57,34 @@ def private(path, directory=False):
     return st.st_uid == os.getuid() and not st.st_mode & 0o077 and (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode))
 
 
+def service_instance(marker):
+    if not private(marker) or marker.stat().st_size > 4096:
+        return None
+    instance = json.loads(marker.read_text()).get('instance')
+    return instance if isinstance(instance, str) and re.fullmatch('[a-f0-9]{32}', instance) else None
+
+
+def missing_service(marker, snapshot):
+    """Display only. Whether Docker knows no container with the label of this service any more."""
+    try:
+        instance = service_instance(marker)
+        if not instance or time.time() - marker.stat().st_mtime < 60:  # Its container can still be on the way.
+            return False
+        if 'services' not in snapshot:
+            snapshot['services'] = None
+            snapshot['services'] = set(subprocess.check_output(
+                ['docker', 'ps', '-a', '--filter', 'label=io.cx.workflow.instance',
+                 '--format', '{{.Label "io.cx.workflow.instance"}}'], stderr=subprocess.DEVNULL, timeout=3).split())
+        return snapshot['services'] is not None and instance.encode() not in snapshot['services']
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return False
+
+
 def stopped_service(marker, snapshot):
     """Display only. Match a stopped service by its exact Docker label."""
     try:
-        if not private(marker) or marker.stat().st_size > 4096:
-            return False
-        instance = json.loads(marker.read_text()).get('instance')
-        if not isinstance(instance, str) or not re.fullmatch('[a-f0-9]{32}', instance):
+        instance = service_instance(marker)
+        if not instance:
             return False
         if 'stopped' not in snapshot:
             snapshot['stopped'] = set()
@@ -76,9 +97,18 @@ def stopped_service(marker, snapshot):
         return False
 
 
+def ends_deleted(command):
+    """Whether this command only ends a workflow, because its container was deleted."""
+    return command.endswith('--container-gone') or command.startswith('cx workflows remove ')
+
+
 def recovery_summary(command):
     if ' issues --resume ' in command:
         return 'The batch stopped between actions.'
+    if command.endswith('--container-gone'):
+        return 'The container of this workflow was deleted, so it cannot continue. Check on GitHub what its last step did. Then this cancels it and keeps its files.'
+    if command.startswith('cx workflows remove '):
+        return 'The container of this workflow was deleted, so it cannot continue. This ends it, and asks before it deletes work that is only here.'
     end = 'giving up its turn' if command.endswith('--abandon-native') else 'continuing'
     return f'The workflow was interrupted, and CX checks that the earlier worker has stopped before {end}.'
 
@@ -104,15 +134,18 @@ def pending_intent(root, active):
         return False
 
 
-def next_command(row, status, managed=True, root=None):
-    """Derive guidance from observed state, never from an error or a suggested command."""
+def next_command(row, status, managed=True, root=None, saved=None, missing=False):
+    """Derive guidance from observed state, never from an error or a suggested command.
+
+    `missing` says that the container of a single workflow was deleted, and `saved` is the status in its records.
+    """
     batch = row.get('batchId')
     if isinstance(batch, str) and UUID.fullmatch(batch):
         if status in ('stopped', 'interrupted', 'ready', 'waiting') and not (
                 row.get('active') or row.get('action') or row.get('consumer') or
                 row.get('busy') or (row.get('github') or {}).get('intent')):
             return f'cx workflows issues --resume {batch} --authorize --background'
-    if status in ('interrupted', 'needs-recovery', 'stopped'):
+    if status in ('interrupted', 'needs-recovery', 'stopped') or missing and status in ('blocked', 'waiting-for-user'):
         prefix = 'cx workflows' if managed or batch else 'cx-workflow'
         spawn = (row.get('active') or {}).get('nativeSpawn') or {}
         unresolved = row.get('unresolvedChild') is True
@@ -127,6 +160,11 @@ def next_command(row, status, managed=True, root=None):
                 unresolved = pending_intent(root, row['active'])
             else:
                 unresolved = spawn.get('child') or spawn.get('children') or pending_intent(root, row['active'])
+        if missing and not batch:  # See cancel_removed in cx-workflow-host.py for what it can cancel.
+            refuses = (spawn.get('phase') == 'implement' or row.get('unresolvedChild') is True
+                       or root and any(os.path.lexists(root/name) for name in ('control.json', 'host-restart.json')))
+            return (f"cx workflows recover {row['id']} --reconciled --container-gone" if saved in ('waiting', 'needs-recovery') and not refuses
+                    else f"cx workflows remove {row['id']}")
         abandon = ' --abandon-native' if unresolved and not (row.get('github') or {}).get('intent') else ''
         return f"{prefix} recover {row['id']} --reconciled{abandon}"
     return None
@@ -206,7 +244,7 @@ def read_projections(directory, context, snapshot=None):
                 failures = row.get('checkFailures')
                 row['checkFailures'] = [display_text(line, 242) for line in failures[:12]
                                         if isinstance(line, str)] if isinstance(failures, list) else []
-                service = root/(row['id']+'.service.json')
+                service, saved = root/(row['id']+'.service.json'), row['status']
                 stopped = row['status'] in ('ready', 'running', 'waiting', 'initializing', 'paused') and stopped_service(service, snapshot)
                 # Projections expose only bounded flags, never raw actions or GitHub records.
                 row.pop('active', None)
@@ -218,6 +256,8 @@ def read_projections(directory, context, snapshot=None):
                     row.update(status='interrupted', summary=summary,
                                notice=dict(id=signature, status='interrupted', summary=summary, delivery='ui-only'))
                 command = next_command(row, row['status'], service.exists())
+                if command and missing_service(service, snapshot):
+                    command = next_command(row, row['status'], saved=saved, missing=True)
                 if command:
                     row.update(nextCommand=command, summary=recovery_summary(command))
                     if isinstance(row.get('notice'), dict) and row['notice'].get('status') == 'interrupted':
@@ -264,14 +304,43 @@ def queue_row(batch, context, members):
     parts += [f'{sum(value in OVER for value in status)} ended'] if any(value in OVER for value in status) else []
     return dict(kind='queue', agent=members[0]['agent'], id=batch, batchId=batch, workflow_context=context, name=f'Queue {batch[:8]} · ' + ' · '.join(parts), project='',
                 updated=max(float(row.get('updated') or 0) for row in members), archived=all(row.get('archived') for row in members),
-                unread=any(row.get('unread') for row in members), status='ended' if not asks and not rest else 'open', tree=('queue', context, batch),
-                started=min((row['started'] for row in members if row.get('started')), default=None), ended=None)
+                unread=any(row.get('unread') for row in members), status='ended' if not asks and not rest else 'open', tree=('queue', context, batch), **span(members))
+
+
+def queue_session(home, batch):
+    """The conversation that handed over a queue, as (assistant, ID), or None. Older batches do not know it themselves."""
+    with suppress(OSError, ValueError, AttributeError, TypeError, KeyError, RecursionError):
+        file = Path(home)/'supervisor'/f'{batch}.json'
+        if UUID.fullmatch(batch) and private(file) and file.stat().st_size <= 32*1024*1024:
+            agent, _, identity = json.loads(file.read_text())['session'].partition(':')
+            if agent in ('codex', 'claude') and UUID.fullmatch(identity):
+                return agent, identity
+    return None
+
+
+def link_queues(home, rows):
+    """Show the workflows of a queue below its conversation, also if they were saved without it. This changes nothing that is saved."""
+    known = {}
+    for row in rows:
+        batch = row.get('batchId')
+        if not row.get('startingSession') and isinstance(batch, str):
+            if batch not in known:
+                known[batch] = queue_session(home, batch)
+            if known[batch] and known[batch][0] == row['platform']:
+                row['startingSession'] = known[batch][1]
+
+
+def beneath(headers):
+    """What the row of a conversation says about the workflows below it."""
+    if len(headers) == 1:
+        return dict(workflow_status=headers[0]['status'], **{name: headers[0][name] for name in ('phase', 'started', 'ended')})
+    return dict(workflow_status='ended' if all(row['status'] in OVER for row in headers) else 'open', phase='', **span(headers))
 
 
 def grouped(native, projections, expanded, predicate, sort_key, reverse=False, searching=False, skip=None):
     sources = {(r['agent'], r['id']): r for r in native if r.get('kind') != 'workflow'}
     membership = {(s['agent'], s['id']) for w in projections for s in w['sessions'] if s.get('id')}
-    groups = {}
+    groups, units, queues = {}, [], {}
     for workflow in projections:
         agent, wid = workflow['platform'], workflow['id']
         context = workflow.get('context')
@@ -319,27 +388,43 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False, s
         if not predicate(header) and not any(map(predicate, children)) or skip and not searching and skip(header):
             continue
         starter = agent, workflow.get('startingSession')
-        owner = sources.get(starter) if isinstance(starter[1], str) and starter not in membership else None
-        if owner and not stale and bool(owner.get('archived')) == archived and any(c['depth'] == 1 for c in children):
-            root = dict(owner, tree=starter, workflow_status=status, **common)
-            root, branch = groups.setdefault(starter, (root, []))
-            root['unread'] = root.get('unread') or header['unread']
-            branch.extend(sorted(children, key=lambda c: c['depth']))
+        if stale or not isinstance(starter[1], str) or starter in membership or starter not in sources:
+            starter = None
+        header['tree'] = wid
+        member = header, sorted(children, key=lambda c: c['depth']), starter
+        if batch and (context, batch) in queues:
+            queues[context, batch].append(member)
         else:
-            header['tree'] = wid
-            groups[context, wid, 'workflow'] = header, sorted(children, key=lambda c: c['depth'])
+            units.append([member])
+            if batch:
+                queues[context, batch] = units[-1]
+    # Each single workflow and each queue stands below the conversation that started it, if that is in the same view.
+    below = {}
+    for members in units:
+        headers = [header for header, _, _ in members]
+        header, children, _ = members[0]
+        starter = next((starter for _, _, starter in members if starter), None)
+        nested = starter and bool(sources[starter].get('archived')) == all(row['archived'] for row in headers)
+        if len(members) > 1:  # The issues of a queue stand below one row. Each one opens on its own.
+            context, batch = header['workflow_context'], header['batchId']
+            key, unit = ('queue', context, batch), (queue_row(batch, context, headers), [member[:2] for member in members])
+        else:
+            key, unit = (header['workflow_context'], header['id'], 'workflow'), (header, children)
+        if not nested:
+            groups[key] = unit
+            continue
+        if starter not in groups:
+            groups[starter] = dict(sources[starter], tree=starter), []
+            below[starter] = []
+        below[starter].extend(headers)
+        # The coordinator stands for its workflow.
+        groups[starter][1].extend(children if len(members) == 1 and any(c['depth'] == 1 for c in children) else [unit])
+    for starter, headers in below.items():
+        root = groups[starter][0]
+        root.update(beneath(headers), unread=bool(root.get('unread')) or any(row['unread'] for row in headers))
     for key, row in sources.items():
         if key not in membership and key not in groups and predicate(row):
             groups[key] = row, []
-    # The issues of a queue stand below one row. Each one opens on its own.
-    queues = {}
-    for key, (parent, children) in list(groups.items()):
-        if parent.get('kind') == 'workflow' and parent.get('batchId'):
-            queues.setdefault((parent.get('workflow_context'), parent['batchId']), []).append(key)
-    for (context, batch), keys in queues.items():
-        if len(keys) > 1:
-            members = [groups.pop(key) for key in keys]
-            groups['queue', context, batch] = queue_row(batch, context, [parent for parent, _ in members]), members
     result = []
 
     def order(pairs):
@@ -350,7 +435,7 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False, s
         if not searching and parent.get('tree') not in expanded:
             return
         for child in order(children) if parent.get('kind') == 'queue' else children:
-            if parent.get('kind') == 'queue':
+            if isinstance(child, tuple):
                 show(*child, deeper + 1)
             else:
                 result.append(dict(child, depth=child.get('depth', 0) + deeper) if deeper else child)
@@ -440,6 +525,46 @@ def unrelated_start(history, agent, ids, marker, environment):
     return stopped is None and start_end(marker, environment) == 0
 
 
+def began_elsewhere(history, agent, identity, marker):
+    """Whether the first folder of a conversation proves that the start behind this marker did not create it.
+
+    Every worker starts in the worktree of its workflow, and the ID of the workflow is a part of that path.
+    The CLI writes the folder to the top of its file. A missing, unfinished or compressed file proves nothing.
+    """
+    found = False
+    try:
+        if not private(marker) or marker.stat().st_size > 65536:
+            return False
+        owner = json.loads(marker.read_text())['workflowId']
+        if not UUID.fullmatch(owner):
+            return False
+        for pattern in (f'sessions/**/*{identity}*', f'archived_sessions/**/*{identity}*') if agent == 'codex' else (f'projects/*/{identity}.jsonl',):
+            for file in history.glob(pattern):
+                if file.resolve() != file.absolute():
+                    return False
+                with os.fdopen(os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                        return False
+                    folder = None
+                    for _ in range(1 if agent == 'codex' else 50):
+                        line = stream.readline(4*1024*1024)
+                        row = json.loads(line)
+                        if not line.endswith(b'\n') or not isinstance(row, dict):
+                            return False
+                        start = row['payload'] if agent == 'codex' and row['type'] == 'session_meta' else row
+                        if 'cwd' in start:
+                            if start['id' if agent == 'codex' else 'sessionId'] == identity:
+                                folder = start['cwd']
+                            break
+                if not isinstance(folder, str) or not folder.startswith('/') or owner in folder:
+                    return False
+                found = True
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return False
+    return found
+
+
 def tiers():
     """How far CX goes by itself: the limits of Standard, Extended and Marathon. The container has the same file. None means no end."""
     return json.loads((Path(__file__).resolve().parent.parent/'container'/'cx-limits.json').read_text())
@@ -460,6 +585,49 @@ def start_seconds(state):
     return max(own if type(own) is int and 0 < own <= most else usual, *(value for value in (review, longest) if type(value) is int and value <= most), 900)+300
 
 
+def first_gone(marker, instance):
+    """Docker has no time for a container that is gone. Remember the first confirmed absence on
+    this one-use marker, so that later checks cannot move the cutoff."""
+    key = 'user.cx.gone.'+instance
+    try:
+        os.setxattr(marker, key, str(int(time.time())).encode(), os.XATTR_CREATE, follow_symlinks=False)
+    except OSError:
+        pass
+    return int(os.getxattr(marker, key, follow_symlinks=False))
+
+
+def absent(result, name):
+    return result.returncode == 1 and bool(re.fullmatch(
+        r'(?:Error(?: response from daemon)?: )?No such (?:object|container): '+name, result.stderr.strip(), re.I))
+
+
+def may_start(line, wid, began):
+    """Whether this container can belong to a start of the workflow. Batches and sessions do not name their workflows, so each one
+    that was there before the start counts."""
+    created, service, batch, command = line.split('\t', 3)
+    if service:
+        return wid in command
+    return (bool(batch) or '--cx-' in command) and datetime.datetime.strptime(' '.join(created.split()[:3]), '%Y-%m-%d %H:%M:%S %z').timestamp() <= began+1
+
+
+def orphan_end(marker, start):
+    """When a start ended whose workflow has no files any more, or None without proof that its container is gone."""
+    wid, session, began = start['workflowId'], start.get('sessionContainer') or '', marker.lstat().st_mtime_ns // 1_000_000_000
+    if session:
+        if not re.fullmatch(r'cx-\d+-\d+/[a-f0-9]{32}', session):
+            return None
+        name, instance = session.split('/')
+        gone = absent(subprocess.run(['docker', 'inspect', '--format', '{{.State.Running}}', name], capture_output=True, text=True, timeout=3), name)
+    else:  # Only the files said which container it had.
+        instance = wid
+        result = subprocess.run(['docker', 'ps', '--all', '--no-trunc', '--format', '{{.CreatedAt}}\t{{.Label "io.cx.workflow.instance"}}\t{{.Label "io.cx.batch.instance"}}\t{{.Command}}'],
+                                capture_output=True, text=True, timeout=3)
+        gone = result.returncode == 0 and not any(may_start(line, wid, began) for line in result.stdout.splitlines())
+    stop = first_gone(marker, instance) if gone else 0
+    longest = max(limits[name] for limits in tiers().values() for name in ('actionSeconds', 'reviewSeconds'))+300
+    return min(stop, began+longest) if stop > 0 and stop >= began else None
+
+
 def start_end(marker, environment):
     """Return zero for terminal workflows, a stop second, or None without proof."""
     try:
@@ -475,6 +643,8 @@ def start_end(marker, environment):
             root = store/'workflows'/wid
             state_file = root/'state.json'
             if not state_file.exists():
+                if root.exists():
+                    return None
                 continue
             context = hashlib.sha256(os.fsencode(data)+b'\0'+os.fsencode(store)).hexdigest()
             if (not registry_for(data, context) or state_file.resolve() != state_file.absolute()
@@ -516,17 +686,8 @@ def start_end(marker, environment):
                 label, running, finished = result.stdout.split()
                 if label == instance and running == 'false' and finished.endswith('Z'):
                     stop = int(datetime.datetime.fromisoformat(finished).timestamp())
-            elif result.returncode == 1 and re.fullmatch(
-                    r'(?:Error(?: response from daemon)?: )?No such (?:object|container): '+name,
-                    result.stderr.strip(), re.I):
-                # Docker lost FinishedAt. Remember the first confirmed absence on
-                # this one-use marker, so later checks cannot move the cutoff.
-                key = 'user.cx.gone.'+instance
-                try:
-                    os.setxattr(marker, key, str(int(time.time())).encode(), os.XATTR_CREATE, follow_symlinks=False)
-                except OSError:
-                    pass
-                stop = int(os.getxattr(marker, key, follow_symlinks=False))
+            elif absent(result, name):
+                stop = first_gone(marker, instance)
             began = marker.lstat().st_mtime_ns // 1_000_000_000
             if stop > 0 and stop >= began:
                 # The first look can be days late, and a refused recovery starts
@@ -534,6 +695,7 @@ def start_end(marker, environment):
                 # later conversations never belong to it.
                 return min(stop, began+start_seconds(state))
             return None
+        return orphan_end(marker, start)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError, subprocess.SubprocessError):
         pass
     return None
@@ -554,7 +716,7 @@ def native_claim(data_home, agent, identity, environment=None):
         for name in files:
             if name.endswith('.starting'):
                 marker = history/'cx-workflow-owned'/name
-                if not unrelated_start(history, agent, [identity], marker, environment):
+                if not began_elsewhere(history, agent, identity, marker) and not unrelated_start(history, agent, [identity], marker, environment):
                     return None
         # A claim can replace a marker while transcript or Docker checks run.
         if (history/'cx-workflow-owned'/'.mutation').exists():
@@ -575,7 +737,8 @@ def start_message(data_home, agent, identity, environment=None):
             if not private(marker) or marker.stat().st_size > 65536:
                 continue
             owner = json.loads(marker.read_text())['workflowId']
-            if UUID.fullmatch(owner) and not unrelated_start(history, agent, [identity], marker, environment):
+            if (UUID.fullmatch(owner) and not began_elsewhere(history, agent, identity, marker)
+                    and not unrelated_start(history, agent, [identity], marker, environment)):
                 return (f'Workflow {owner[:8]} is starting. Try again in a few seconds. '
                         f'If this stays, run: cx workflows status {owner[:8]}')
     except (OSError, ValueError, KeyError, TypeError):
@@ -658,7 +821,7 @@ def supplement_projection(row, store):
             # A kill can leave the projection behind either hook consumption
             # or publication of the durable foreground proof.
             if row.get('nextCommand') and row.get('action') == (state.get('active') or {}).get('id'):
-                command = next_command(state, row['status'], row['nextCommand'].startswith('cx workflows'), root)
+                command = next_command(state, row['status'], row['nextCommand'].startswith('cx workflows'), root, state.get('status'), ends_deleted(row['nextCommand']))
                 if command and command != row['nextCommand']:
                     row.update(nextCommand=command, summary=recovery_summary(command))
                     if row.get('notice'):
@@ -676,7 +839,8 @@ def supplement_projection(row, store):
 def supplement_projections(data_home, rows):
     pending = {}
     for row in rows:
-        if not row.get('authorizedAt') or (row.get('nextCommand') and row.get('action')):
+        command = row.get('nextCommand')
+        if not row.get('authorizedAt') or command and (row.get('action') or ends_deleted(command)):
             pending.setdefault(row['context'], []).append(row)
     if not pending:
         return
@@ -709,23 +873,34 @@ def read_all_projections(data_home):
             if len(rows) >= 256:
                 break
         supplement_projections(data_home, rows)
+        link_queues(data_home, rows)
         return rows
     except OSError:
         return []
 
 
+def timestamp(value):
+    if type(value) in (float, int):
+        return datetime.datetime.fromtimestamp(value, datetime.timezone.utc)
+    if isinstance(value, str) and value.endswith('Z'):
+        value = value[:-1]+'+00:00'
+    return datetime.datetime.fromisoformat(value)
+
+
+def span(rows):
+    """When the first of these workflows started, and when the last one ended. None while one goes on, or if a time is unknown."""
+    def of(choose, values):
+        try:
+            return choose(values, key=timestamp)
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+    over = all(row['status'] in OVER and row.get('ended') for row in rows)
+    return dict(started=of(min, [row['started'] for row in rows if row.get('started')]), ended=of(max, [row['ended'] for row in rows]) if over else None)
+
+
 def elapsed_seconds(start, end=None):
-    from datetime import datetime, timezone
-
-    def timestamp(value):
-        if type(value) in (float, int):
-            return datetime.fromtimestamp(value, timezone.utc)
-        if isinstance(value, str) and value.endswith('Z'):
-            value = value[:-1]+'+00:00'
-        return datetime.fromisoformat(value)
-
     try:
-        finish = timestamp(end) if end is not None else datetime.now(timezone.utc)
+        finish = timestamp(end) if end is not None else datetime.datetime.now(datetime.timezone.utc)
         return max(0, int((finish - timestamp(start)).total_seconds()))
     except (TypeError, ValueError, OverflowError, OSError):
         return None
@@ -758,7 +933,8 @@ NEEDS_BRIEF = re.compile('Approve sensitive paths |Correction round limit reache
 
 
 # The owner has to do something on GitHub first. An answer then lets the workflow go on, but no assistant can give it.
-OWNER_ACTS = re.compile('was closed on GitHub without a merge|was merged on GitHub without the last work of CX|closes another issue on GitHub|has a merge queue, which CX does not use')
+OWNER_ACTS = re.compile('was closed on GitHub without a merge|was merged on GitHub without the last work of CX|closes another issue on GitHub|has a merge queue, which CX does not use|'
+                        'GitHub does not run the required check')
 
 
 def open_question(state):

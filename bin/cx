@@ -1106,7 +1106,8 @@ run_container() {
                 die "The repository has to be inside the project or a folder from --add-dir: $issue_repository"
         fi
         CODEX_ARGS=("$issue_command" "${issue_args[@]}")
-        if [[ "$issue_command" == issue && "${CX_DISCORD_STARTER:-}" =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]]; then
+        # The conversation that asked for the work. Sessions shows the workflows below it.
+        if [[ ( "$issue_command" == issue || "$issue_command" == issues && "${issue_args[0]}" != --resume ) && "${CX_DISCORD_STARTER:-}" =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]]; then
             local session_variable=CODEX_THREAD_ID
             [[ "$AGENT" != claude ]] || session_variable=CLAUDE_CODE_SESSION_ID
             github_mount+=(--env "$session_variable=$CX_DISCORD_STARTER")
@@ -1460,12 +1461,18 @@ doctor() {
     done
     if [[ -f "$CONFIG_DIRECTORY/config.toml" ]]; then
         printf 'OK: system config\n'
-        local part missing=false
+        local part number=0 missing='' end
         while IFS= read -r part; do
-            [[ -z "$part" ]] || grep -Fq -- "$part" "$CONFIG_DIRECTORY/config.toml" || missing=true
+            number=$((number+1))
+            [[ -z "$part" ]] || grep -Fq -- "$part" "$CONFIG_DIRECTORY/config.toml" || missing+="  line $number: ${part:0:80}..."$'\n'
         done <"$CX_ROOT/container/cx-guidance.txt"
-        [[ "$missing" == false ]] ||
-            printf 'NOTE: The text for Codex in config.toml is your own or an old one. Codex sessions may not know every CX feature. Compare it with %s\n' "$CX_ROOT/container/cx-guidance.txt"
+        if [[ -n "$missing" ]]; then
+            end="$(awk '/^developer_instructions = """/ { inside = 1 } inside { marks += gsub(/"""/, "&"); if (marks >= 2) { print NR; exit } }' "$CONFIG_DIRECTORY/config.toml")"
+            printf 'NOTE: The text for Codex in config.toml is your own or an old one. Codex sessions may not know every CX feature.\n'
+            printf 'These paragraphs of %s are missing in it, or differ:\n%s' "$CX_ROOT/container/cx-guidance.txt" "$missing"
+            printf 'Copy those that you want to developer_instructions in %s%s\n' "$CONFIG_DIRECTORY/config.toml" \
+                "${end:+, before the \"\"\" in line $end and with an empty line between two paragraphs}"
+        fi
     else
         printf 'MISSING: system config\n'; failed=1
     fi

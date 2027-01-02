@@ -498,9 +498,15 @@ check('the text for Codex follows the update, and what the user changed stays',(
   // The user changed the text itself. It stays, and CX says what that means.
   const own=current.replace('Scheduled tasks, automations','Tasks, automations');
   fs.writeFileSync(config,own);
-  assert.match(install(),/Your own text for Codex stays .*[^]*do not learn what is new/);
+  assert.match(install(),/Your own text for Codex stays .*[^]*do not learn what is new[^]*cx --doctor names/);
   assert.equal(read(),own);
-  assert.match(doctor(),/NOTE: The text for Codex/);
+  // The doctor names exactly what is missing, and the line of the closing quotes.
+  const named=()=>[...doctor().matchAll(/^  line (\d+): (.*)\.\.\.$/gm)].map(([,line,words])=>[Number(line),words]),texts=fs.readFileSync(path.join(root,'container/cx-guidance.txt'),'utf8').split('\n');
+  assert.deepEqual(named(),[[texts.findIndex(text=>text.startsWith('Scheduled tasks'))+1,texts.find(text=>text.startsWith('Scheduled tasks')).slice(0,80)]]);
+  assert.ok(doctor().includes(`config.toml, before the """ in line ${own.trimEnd().split('\n').length} and`));
+  fs.writeFileSync(config,"developer_instructions = 'Short'\n");
+  assert.equal(named().length,texts.filter(Boolean).length);
+  assert.match(doctor(),/developer_instructions in .*config\.toml\n/);
   // Nothing is missing if the user only added something, and a link to a file of the user stays.
   fs.writeFileSync(config,current.replace(/"""$/m,'\n\nAlways answer in French."""'));
   assert.doesNotMatch(install(),changed);

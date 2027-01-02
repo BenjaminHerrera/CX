@@ -542,7 +542,7 @@ class SessionMenu:
         self.handoff(0)
 
     def new_conversation(self):
-        if self.worker:
+        if self.worker and self.operation != 'list':  # Loading the list changes nothing, so nobody has to wait for it.
             return
         if not self.can_switch():
             self.message = 'Return to assistant focus after remote work finishes before starting a conversation.'
@@ -939,7 +939,7 @@ class SessionMenu:
                 self.choose(self.target, self.account_rows[self.account_index])
         elif not self.worker and packet == b'f':
             self.request('list')
-        elif not self.worker and packet == b'n':
+        elif packet == b'n':
             self.new_conversation()
         elif not self.worker and row:
             if 'tree' in row and (packet in (b' ', b'+', b'-') or row.get('kind') == 'queue' and packet in (b'\r', b'\n')):

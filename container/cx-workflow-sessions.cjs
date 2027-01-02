@@ -85,6 +85,14 @@ function claim({root,agent,id,workflowId,actionId}) {
     atomic(file,{schema:1,agent,id,workflowId,actionId:actionId||null});
   }finally {lock.close();}
 }
+// What one workflow owns. Another one can change its own claims at the same moment, so this waits for it like every claim.
+function claims({root,workflowId}) {
+  const lock=gate(root);
+  try {
+    return fs.readdirSync(lock.dir).filter(name=>/\.(starting|json)$/.test(name)).sort()
+      .map(name=>({name,claim:record(path.join(lock.dir,name))})).filter(row=>row.claim.workflowId===workflowId);
+  }finally {lock.close();}
+}
 function release({root,agent,id,workflowId}) {
   id=identity(agent,id);const lock=gate(root);
   try {const file=path.join(lock.dir,id+'.json');if(fs.existsSync(file)){if(record(file).workflowId!==workflowId)throw Error('Workflow ownership mismatch');fs.unlinkSync(file);}
@@ -269,7 +277,7 @@ function publish(state) {
       ...row.tail.split('\n').slice(-2).filter(Boolean).map(line=>'  '+clean(line))]),
     updated:Date.now()/1000,title:clean(state.brief.task),platform:state.brief.platform,status:clean(state.status),sessions,archived:!!state.cleanup?.finished&&state.cleanup.sessions.every(row=>row.outcome!=='unverified'),summary,...(recovery?{recovery}:{}),notice:outbox.entries.at(-1)||null,...parent});
 }
-module.exports={unresolvedChild,claim,release,releaseStopped,beginNative,mutation,publish,record,persist:atomic,observeClaudeSubagent};
+module.exports={unresolvedChild,claim,claims,release,releaseStopped,beginNative,mutation,publish,record,persist:atomic,observeClaudeSubagent};
 module.exports.recoverClaudeDeletion = function(root) {
   gate(root,'claude',true).close();
 };

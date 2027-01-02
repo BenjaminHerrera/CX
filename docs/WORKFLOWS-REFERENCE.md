@@ -193,7 +193,8 @@ It selects `pull_request` jobs targeting that branch. The plan records the
 file, job ID, display names, conditions and uncertainties. For matrix jobs,
 expressions and reusable workflows it may obtain names from an earlier
 successful PR run if the workflow file at that run's head matches the base
-file exactly. CX matches exact static names first, then the longest matching
+file exactly. The same applies to workflows of the same repository that it calls
+with `uses: ./.github/workflows/NAME.yml`. CX matches exact static names first, then the longest matching
 literal prefix. When prefixes tie, any unconditional match keeps the check
 mandatory. CX leaves unresolved names out and reports the gap. That includes
 names or matrices that change with each pull request, such as names with the
@@ -357,7 +358,7 @@ Existing workflows keep their saved limits and usage when CX is upgraded.
 | The issue demands evidence that no worker can deliver, for example from a physical device, a deployment or production data | Say whether it can be finished without it. CX asks this before the first worker starts, and never an assistant |
 | A [sensitive path](#sensitive-paths) changed | Review the files and approve exact paths in the brief |
 | The first worker made no commit at all | Revise the brief |
-| Reviewer and worker do not agree, and the worker changed nothing | Say whether it has to change or is fine as it is. The next reviewer gets your answer |
+| Reviewer and worker do not agree, and the worker changed nothing | Say whether it has to change or is fine as it is. [Your answer](#brief-revisions) then reaches a worker or a reviewer |
 | Two rounds in a row brought nothing new, also after the coordinator said how to go on. More with [higher limits](WORKFLOWS.md#limit-tiers) | Say how to continue, or allow more |
 | The round limit is reached | Choose a [higher tier](WORKFLOWS.md#limit-tiers) for the issue, raise `limits.correctionRounds` up to 100, or finish manually |
 | GitHub gave a check [no machine](#checks-without-a-machine) | Nothing. The issue waits and does not ask |
@@ -367,7 +368,9 @@ Existing workflows keep their saved limits and usage when CX is upgraded.
 | A local check cannot start, or did not finish twice in a row | Correct it, leave it out, or raise `limits.checkSeconds` |
 | It is not confirmed that the issue is complete | Say what is missing, or that it is complete as it is |
 | Somebody closed the pull request on GitHub | Open it again, or cancel the issue |
-| `Merge confirmed; new evidence needs review` | Only without the issue preset. The PR is merged, but the issue is still open. Run `cx workflows resume ID` on your computer, `cx-workflow resume ID` inside CX, or resume the batch. If a new comment is the reason, close the issue yourself |
+| GitHub does not run a required check, for example on a draft | Do what the question says on GitHub, then answer |
+| A required check failed on the merged commit | Say whether CX should close the issue as it is. If the change needs a correction, open a new issue for it |
+| `Merge confirmed; new evidence needs review` | Only without the issue preset or with `--stop-at merge`. The PR is merged, and the message says what has changed. If these are only checks, wait until they have passed. Then run `cx workflows resume ID` on your computer, `cx-workflow resume ID` inside CX, or resume the batch. Otherwise look at it, close the issue yourself and cancel the workflow |
 
 ### Sensitive Paths
 
@@ -461,8 +464,10 @@ tests and quote a short message as evidence.
 Keep logs private. Redaction cannot recognize every secret. A timeout or
 launch failure still stops the run, with diagnostics saved for inspection.
 
-A worker can run `cx-workflow checks` in the worktree to run the same tests.
-This prints names and exit codes, and records nothing.
+CX tells each worker to run only the tests that belong to its change, because CX runs all
+checks itself on the commit afterwards. Only these results count. A worker can run
+`cx-workflow checks NAME` in the worktree to repeat one check as CX runs it, or
+`cx-workflow checks` for all of them. This prints names and exit codes, and records nothing.
 
 <a id="limits"></a>
 <a id="limits-and-defaults"></a>
@@ -680,6 +685,11 @@ begins. If CX cannot take the brief after all, the issue stops with a question.
 - **Afterwards** the workflow is `paused`, the revision number goes up, and
   earlier approvals and test results no longer count. The old brief is kept.
   Used rounds are not given back.
+- **If an issue already has a commit,** the coordinator first decides whether its content has to
+  change. If so, a worker starts at once, without another review of the old commit. Otherwise
+  the commit gets its checks and a fresh review. A worker also starts at once if you only raised
+  a limit after a review that left findings open. CX reviews every result of a worker before
+  the merge.
 - **A single workflow** needs its running container. After a reboot, recover it
   first. `--resume` continues the workflow.
 - **An issue in a batch** cannot use `--resume`. Revise it, then resume the
@@ -730,10 +740,30 @@ success. Discovered jobs with `if`, path filters or a `types` list missing
 either `opened` or `synchronize` only have to succeed when they run. This also
 applies to jobs that depend on them through one or more `needs` declarations.
 The plan names the conditional prerequisites for each job. CX ignores
-a skipped run only if all its jobs are skipped and listed as
-conditional. GitHub-required jobs remain mandatory. CX checks for newly
-started jobs after marking a draft ready. `waitReason` names outstanding
+a skipped run only if all its jobs are skipped and have a condition.
+GitHub-required jobs remain mandatory. `waitReason` names outstanding
 checks. A failed job goes back to the implementer for correction.
+
+**Drafts.** When the plan is made, CX also notes which workflows GitHub can skip as a
+whole, and which start for `ready_for_review` (`draftWorkflows` in the plan). If only
+checks from these are missing, CX marks the draft ready after the last review. They have
+to pass before another last review leads to the merge. CX also gives other jobs
+that start for `ready_for_review` two minutes to appear, also if you have marked the draft
+ready yourself. A file that CX cannot read is not in the plan, and then a skipped run blocks the merge.
+
+If such a required check does not start, CX asks you what to do. It asks at once if GitHub
+skips the check again, if it does not start for a new commit, or if CX may not mark the
+draft ready (`--no-merge`). Otherwise it waits ten minutes first.
+
+**Workflows that are switched off.** If a discovered job has no run, CX asks GitHub
+whether its workflow is switched off, and then no longer waits for it. The journal
+has one `workflow-switched-off` entry for each file. Checks that GitHub or your
+`requiredChecks` name stay required.
+
+**Checks that change during the merge.** With the issue preset, a last review gets them
+and decides whether the issue is complete. Without it, or with `--stop-at merge`, the
+workflow stops. `resume` finishes it if nothing but checks has changed and all of them
+have passed, by the list from the review before the merge. Runs that GitHub skipped do not matter.
 
 CX stops on unreadable branch rules unless GitHub explicitly says the plan
 or repository visibility prevents their use. The issue plan identifies those
@@ -794,7 +824,7 @@ These are the names that GitHub uses for fine-grained tokens:
 | | Classic protection, if the branch is protected | Administration: read |
 | | Commit statuses | Commit statuses: read |
 | | Check runs | Not available to fine-grained tokens in private repositories |
-| | Actions runs and jobs | Actions: read |
+| | Actions workflows, runs and jobs | Actions: read |
 | | PRs, reviews and review comments | Pull requests: read |
 | | Issue and its comments | Issues: read |
 | Plan and review comments | Comment on the issue or PR | Issues: write |
@@ -884,7 +914,7 @@ Use the replacement workflow ID for controls.
 
 `cx workflows supervise` starts a batch and looks after it, or adopts a batch or single
 workflows by their full IDs. `--max-active` is 1 to 20, `--interval` 15 to 300 seconds
-(default 60). `--board`, `--board-status`, `--exclusive`, `--cli` and `--account` apply to a
+(default 60). `--board`, `--exclusive`, `--cli` and `--account` apply to a
 new batch, and so do `--check`, `--check-for`, `--skip-check`, `--draft` and `--continue-drafts`. Put other options of
 `cx workflows issues` after `--`, for example `-- --no-merge`.
 
@@ -904,7 +934,7 @@ new batch, and so do `--check`, `--check-for`, `--skip-check`, `--draft` and `--
 | `--skip-check ISSUE=NAME` | This issue goes without this check. The checks `offline`, `docs` and `diff` always run, and one other test has to remain. Repeatable |
 
 `supervise QUEUE` with `--max-active`, `--share-limit`, `--limits`, `--limits-for`, `--max-rounds`, `--tokens-per-day`, `--continue-drafts`,
-`--draft`, `--check-for` or `--skip-check` changes a queue that runs. A new limit does not interrupt anything: what works already ends its step first.
+`--draft`, `--check-for`, `--skip-check` or `--board-status` changes a queue that runs. A new limit does not interrupt anything: what works already ends its step first.
 For several single workflows, `--max-active` also keeps their order: CX pauses the later ones
 between two steps and continues them one after the other. If you continue one yourself, CX leaves
 it alone. `cx workflows pause ID --between-steps` is the same kind of pause. A
@@ -986,7 +1016,7 @@ a notice before the last decision. Questions about sensitive files and limits al
 | `supervisor` | Whether the process runs or hangs, and its last sign of life |
 | `lastAttempt`, `lastSuccess`, `failedLooks`, `error`, `nextLook` | The last looks at the state. A growing gap between the first two means that CX cannot see the queue |
 | `lastProgress` | The last new step, commit, check, CI result, write or question. Reading the same state again does not count |
-| `board`, `refused` | The board with its last error and the time of its `next` try, the columns that CX takes and the cards that it left at the start. Issues that CX cannot take, with the reason. It looks at them again every hour |
+| `board`, `refused` | The board with its last error and the time of its `next` try, the columns that CX takes and the cards that it leaves, and as `missing` a chosen column that the board does not have. Issues that CX cannot take, with the reason. It looks at them again every hour |
 | `repository`, `limit`, `sharesLimit` | The folder of the repository, and how many issues may run at once |
 | `limits`, `today` | The [tier](WORKFLOWS.md#limit-tiers) of the queue. The measured `tokens` since midnight, the `most` that you allow, and `waitsUntil` if they are used up |
 | `issues` | For each issue `state`, its `limits`, `reason`, `lastSeen`, `lastProgress`, `phase`, `worker`, `revision`, `baseHead`, `candidateHead`, `question` and `nextCommand`. After a recovery also `tries` at the same step, and `nextTry` as long as CX tries again. A question has `answeredBy`, the `reason` if you have to answer it, and `decisionsLeft` for an assistant |
@@ -1346,13 +1376,19 @@ reset or you signed in again.
 workflow again. The workflow stays idle until the recovery is done. A pause and
 a final state survive any number of restarts.
 
-If the container was deleted, `cx workflows` cannot continue the workflow. Check
-that no worker runs and what happened on GitHub, then run
-`cx workflows recover ID --reconciled --container-gone` to cancel a workflow in
-`waiting` or `needs-recovery`. In another active state, run
-`cx-workflow cancel ID` inside CX instead. CX refuses `--container-gone` if a
-live or unverified consumer, a recovery lock, an open request or a native worker is left. Afterwards,
-`issue NN --restart` starts a new run.
+If the container was deleted, `cx workflows` cannot continue the workflow. `cx workflows status ID`
+then names the command that ends it. Check what happened on GitHub first. Only `status` asks Docker
+about every workflow. `cx workflows list` and Sessions name the command if the workflow was
+interrupted or needs recovery. In every other state, they still show the last saved state.
+
+- `cx workflows recover ID --reconciled --container-gone` cancels a workflow in `waiting` or
+  `needs-recovery` and keeps its files. CX refuses it if a live or unverified consumer, a recovery
+  lock, an open request or a native worker is left. Afterwards, `issue NN --restart` starts a new run.
+- `cx workflows remove ID` works in every state. It ends the workflow and deletes it, and
+  [asks before it deletes work](SESSIONS.md#delete-a-conversation-with-everything-beneath-it) that
+  is not on GitHub.
+- To keep the files of a workflow in another state, run `cx-workflow cancel ID` inside CX. If it
+  says that the workflow remains in `needs-recovery`, the first command finishes the cancellation.
 
 <a id="security-properties"></a>
 

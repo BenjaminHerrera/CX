@@ -176,7 +176,7 @@ can list the conversation until then. Do not resume it there.
 ### Delete a Conversation with Everything Beneath It
 
 Deleting a main conversation also deletes its subagents and every issue workflow
-that was started from it:
+that was started from it. That includes the queues that it handed over, as the tree shows them:
 
 - the conversations of the workflow, also archived ones
 - its worktree, its local branch `cx-workflow/ID` and its stopped container
@@ -304,13 +304,15 @@ Below it are the coordinator and then the workers.
 
 Trees start closed. A search opens the trees that match.
 
-**A queue has one row** for all its issues. It names what needs a look, what is in progress, and how many are open or have ended:
+**A queue has one row** for all its issues. It names what needs a look, what is in progress, and how many wait or have ended:
 
 ```text
-› + Queue 51016394 · #35 Login in progress · 2 more open · 1 ended
+› − Plan the next release                                            │ open · 5:12:31
+    + Queue 51016394 · #35 Login in progress · 2 waiting · 1 ended   │ open · 5:12:31
 ```
 
-Space or Enter opens its issues, and each of them opens in the same way.
+It stands below the conversation that handed the queue over, also while the queue runs without that conversation. Space or Enter
+opens its issues, and each of them opens in the same way. If only one issue is left to show, it stands there without the row of the queue.
 
 **Ended workflows leave the *Active* view** as soon as you have opened their notice, and otherwise after a day. Status *All* and a
 search still find them. The short conversations in which an assistant decides a question of a queue are not saved any more. Those

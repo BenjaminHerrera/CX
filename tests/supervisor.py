@@ -54,7 +54,7 @@ class World:
         self.lock_file.touch(0o600)
         self.states = {}
         self.by_assistant = []
-        self.log, self.failing, self.refuse, self.processes, self.on, self.service = [], None, {}, {}, {}, 'running'
+        self.log, self.failing, self.refuse, self.processes, self.on, self.service, self.command = [], None, {}, {}, {}, 'running', None
         self.now, self.told, self.bot, self.decision, self.step_number = 1_800_000_000.0, [], True, None, 0
         self.think = lambda record, values: self.decision(values)
         self.live(True)
@@ -147,7 +147,7 @@ class World:
         number = next((n for n in self.generation if self.id(n) == target), None)
         self.by_assistant += [number] if '--by-assistant' in arguments else []
         if operation == 'status':
-            return 0, json.dumps(dict(service=self.service, nextCommand=f'cx workflows recover {target} --reconciled')), ''
+            return 0, json.dumps(dict(service=self.service, nextCommand=self.command or f'cx workflows recover {target} --reconciled')), ''
         if operation == 'leftovers':
             names = self.processes.get(number, [])
             if '--stop' in arguments:
@@ -1190,6 +1190,17 @@ class Tiers(Case):
         self.look(30, 2 * 24 * 3)
         self.assertEqual(self.did(), ['recover'] * 8)
 
+    def test_a_waiting_issue_shows_the_limits_of_its_queue(self):
+        world = self.begin(1, 2, 3)
+        world.pending(2)
+        world.pending(3)
+        self.look()
+        self.assertEqual([item['limits'] for item in self.report()['issues']], ['standard'] * 3)
+        world.batch['shared'] = ['--limits=marathon', '--limits-for=3=extended']
+        world.live(True)
+        self.look()
+        self.assertEqual([item['limits'] for item in self.report()['issues']][1:], ['marathon', 'extended'])
+
 
 class NoSilenceAndNoNoise(Case):
     """Each case once left the owner without a word, or with the same words again and again."""
@@ -1207,6 +1218,27 @@ class NoSilenceAndNoNoise(Case):
         world.work(1)
         self.look()
         self.assertEqual((self.states(), self.queue.open()), ({1: 'working'}, []))
+
+    def test_a_deleted_container_is_not_recovered(self):
+        from cx_workflows import next_command
+        for saved, command in (('waiting', '--container-gone'), ('ready', 'cx workflows remove ')):
+            with self.subTest(saved=saved):
+                world = self.begin(1, kind='workflows')
+                world.service, world.command = 'stopped', next_command(dict(id=world.id(1)), 'interrupted', saved=saved, missing=True)
+                self.look(1, 60)
+                self.assertEqual(self.did(), [])
+                told, = self.texts()
+                self.assertIn(command, told)
+                self.assertIn('was deleted, so it cannot continue', told)
+                self.assertNotIn('To continue', told)
+        # Also after a second refusal of the provider: nothing can try it once more.
+        world = self.begin(1, kind='workflows')
+        world.interrupt(1, 'The provider has ended the worker with an error: flagged.', refusals=dict(dispatcher=2), active=None)
+        with mock.patch('cx_workflows.missing_service', return_value=True):
+            self.look(1, 3)
+        told, = self.texts()
+        self.assertIn('was deleted, so it cannot continue', told)
+        self.assertNotIn('To try it once more', told)
 
     def test_docker_does_not_answer(self):
         world = self.begin(1, kind='workflows')
@@ -1537,6 +1569,9 @@ class Alone(Case):
         self.assertEqual((asked, world.log, len(self.texts('#1 asks: Pull request'))), ([], [], 1))
         question = self.report()['issues'][0]['question']
         self.assertEqual(question['answeredBy'], 'owner')
+        world.ask(1, 'GitHub does not run the required check ci. It was skipped again. Change the condition. Then answer here.')
+        self.look(1, 3)
+        self.assertEqual((asked, world.log, self.report()['issues'][0]['question']['answeredBy']), ([], [], 'owner'))
         # The question after a merge can be decided by an assistant, although other steps cannot be answered then.
         world.set(2, 'blocked', 'blocked', questions=1, question=dict(number=1, text='Pull request #8 is merged, but it is not confirmed that issue #2 is complete.'),
                   github=dict(merge=dict(commit='c' * 40), completion=dict(asked=True)))
@@ -1807,6 +1842,19 @@ class Alone(Case):
         world.live(True)
         self.look()
         self.assertEqual(self.queue.open('links'), [])
+        # A chosen column that is gone. The owner hears it once, with what to do.
+        world.batch['board'].update(missing='The board has no column "Blocking"', has='"Todo", "Blocked"')
+        world.live(True)
+        self.look(1, 5)
+        world.batch['board']['has'] = '"Todo", "Blocked", "QA"'  # Another column is no reason for a second message.
+        world.live(True)
+        self.look(1, 5)
+        text, = self.texts('no column "Blocking"')
+        self.assertIn(f'--board-status "NAME,NAME"', text)
+        del world.batch['board']['missing'], world.batch['board']['has']
+        world.live(True)
+        self.look()
+        self.assertEqual(self.queue.open('columns'), [])
         world.batch['board'].update(next='2027-01-15T09:00:00Z')
         world.live(True)
         self.look()
@@ -3284,6 +3332,48 @@ class Records(Case):
                 cx('supervise', *arguments)
         self.assertEqual((self.store.root.stat().st_mode & 0o777, {file.stat().st_mode & 0o777 for file in self.store.root.iterdir()}), (0o700, {0o600}))
 
+    def test_a_damaged_record_stops_no_other_queue(self):
+        name = str(uuid.uuid4())
+        for text in ('[]', '7', 'null', 'no json'):
+            (self.store.root / f'{name}.json').write_text(text)
+            self.store.write(f'{BATCH}.json', dict(id=BATCH, active=True))
+            self.assertEqual(self.store.queues(), {name: None, BATCH: dict(id=BATCH, active=True)})
+            with mock.patch.object(supervisor.subprocess, 'Popen') as start:
+                supervisor.ensure(self.data, 'cx')
+            self.assertTrue(start.called, text)
+
+    def test_a_single_workflow_whose_files_are_gone(self):
+        world = self.begin(7, kind='workflows')
+        self.look()
+        world.remove(7)
+        self.look(1, 60)
+        self.assertEqual(self.record['clocks'].get('failures'), 0)
+        self.assertEqual([text for text in self.texts() if 'Error' in text], [])
+
+    def test_a_queue_knows_the_conversation_that_started_it(self):
+        extras, started = [], []
+
+        def runner(_, settings=None, **extra):
+            def run(*arguments, given=None, timeout=None):
+                if arguments[1] == 'issues':
+                    started.append(arguments)
+                    extras.append(extra)
+                    return 0, json.dumps(dict(id=str(uuid.uuid4()))) + '\n', ''
+                return 0, '{}', ''
+            return run
+        session = str(uuid.uuid4())
+        for options, wanted in [(('--session', 'codex:' + session, '--cli', 'codex'), dict(CX_DISCORD_STARTER=session)),
+                                (('--session', 'codex:' + session, '--cli', 'claude'), {}),  # Another assistant cannot have this conversation.
+                                (('--cli', 'codex'), {}), ((), {})]:
+            with self.subTest(options=options), mock.patch.object(supervisor, 'runner', runner), mock.patch.object(supervisor, 'ensure'), contextlib.redirect_stdout(io.StringIO()):
+                supervisor.main(['supervise', str(self.data), 'cx', str(len(started) + 1), '--project', str(self.data), *options, '--authorize'])
+            self.assertEqual(extras[-1], wanted)
+            self.assertNotIn('--session', started[-1])
+        # A helper of another conversation does not pass its own one on.
+        with mock.patch.dict(os.environ, CX_DISCORD_STARTER=session):
+            read = ('-c', 'import os; print(os.environ.get("CX_DISCORD_STARTER"))')
+            self.assertEqual([supervisor.runner(sys.executable, {}, **extra)(*read)[1].strip() for extra in ({}, dict(CX_DISCORD_STARTER='mine'))], ['None', 'mine'])
+
     def test_repositories_below_one_folder(self):
         """The repository can be anywhere in the project or in an added folder. Two of them do not mix."""
         calls, batches = [], iter([BATCH, '33333333-3333-4333-8333-333333333333', '44444444-4444-4444-8444-444444444444'])
@@ -3559,9 +3649,9 @@ class Records(Case):
                     asked.append(json.loads(file.read_text()))
                     if answers is not None:
                         (folder / f'reply-{asked[-1]["reply"]}.json').write_text(json.dumps(answers))
-                    if alive != 'busy':
+                    if alive != 'busy' and not cancelled:
                         file.unlink()
-                return 0, json.dumps(dict(alive=bool(alive))), ''
+                return 0, json.dumps(dict(alive=bool(alive), **(dict(saved='cancelled') if cancelled else {}))), ''
             return 0, '{}', ''
 
         def cx(*arguments):
@@ -3569,7 +3659,7 @@ class Records(Case):
             with mock.patch.object(supervisor, 'runner', return_value=run), mock.patch.object(supervisor, 'ensure'), mock.patch.object(supervisor, 'REPLY', .3), contextlib.redirect_stdout(io.StringIO()) as output:
                 supervisor.main(['supervise', str(self.data), 'cx', BATCH[:8], *(['--project', project] if '--project' not in arguments and anywhere is None else []), *arguments])
             return output.getvalue().strip()
-        anywhere = None
+        anywhere, cancelled = None, False
         asked = []
         self.assertEqual(cx('--skip-check', '81=needs', '--check-for=9:unit=a = b', '--from-session'), 'The checks are changed. #81 uses them from now on, and goes on. #9 uses them at its start.')
         self.assertEqual(asked[0]['checks'], ['--check-for=9:unit=a = b', '--skip-check=81=needs'])
@@ -3595,6 +3685,30 @@ class Records(Case):
         self.assertEqual(asked[0]['limits'], dict(tier='marathon', issues={'81': 'extended'}))
         record = self.store.read(f'{BATCH}.json')
         self.assertEqual((record['tier'], record['incidents']), ('marathon', []))
+        # So do the columns of a board. Only a queue that has one can take them.
+        with self.assertRaisesRegex(supervisor.Problem, 'This queue has no board'):
+            cx('--board-status', 'Todo')
+        self.store.write(f'{BATCH}.json', dict(record, board=dict(ref='me/4')))
+        answers = dict(ok=True, columns=['Todo', 'Blocked'])
+        self.assertEqual(cx('--board-status', 'todo, Blocked,'), f'The queue {BATCH[:8]} takes cards from "Todo", "Blocked" from now on.')
+        self.assertEqual(asked[0]['columns'], ['todo', 'Blocked'])
+        answers = dict(ok=True, later=True)
+        self.assertIn('as soon as it can', cx('--board-status', 'Todo'))
+        answers = dict(error='The board has no column "Tod". It has: "Todo"')
+        with self.assertRaisesRegex(supervisor.Problem, 'no column "Tod"'):
+            cx('--board-status', 'Tod')
+        answers = None
+        with self.assertRaisesRegex(supervisor.Problem, 'older CX version, which cannot change the columns'):
+            cx('--board-status', 'Todo')
+        for given, reason in ((('--board-status', ' , '), 'names of columns'), (('--board-status', 'Todo', '--stop'), 'without --board-status')):
+            with self.assertRaisesRegex(supervisor.Problem, reason):
+                cx(*given)
+            self.assertEqual(asked, [])
+        cancelled = True
+        with self.assertRaisesRegex(supervisor.Problem, 'This queue was cancelled'):
+            cx('--board-status', 'Todo')
+        self.assertEqual(list(folder.iterdir()), [])
+        cancelled = False
         # A number of rounds that somebody set once counts more than a tier. Nobody noticed that before.
         answers = dict(fixedRounds=dict(issues=[], rounds=25), **{'9': dict(ok=True, when='from its next step on', fixed=25)})
         self.assertEqual(cx('--limits', 'marathon'), f'CX has given the queue {BATCH[:8]} Marathon limits. #9 uses them from its next step on.\nThe limit of 25 correction rounds stays, '
@@ -3646,7 +3760,7 @@ class Records(Case):
         real, sent = supervisor.request, []
 
         def request(run_, record, value):
-            sent.append({key: item for key, item in value.items() if key != 'reply'})
+            sent.append({key: item for key, item in value.items() if key not in ('reply', 'until')})
             path = real(run_, record, value)
             if 'reply' in value:
                 (folder / f'reply-{value["reply"]}.json').write_text(json.dumps(answers))
@@ -3657,6 +3771,10 @@ class Records(Case):
             answers = {'82': dict(ok=True, when='at its start')}
             self.assertIn('takes #82', cx('--add', '82', '--check-for', '82:unit=x', '--skip-check', '82=slow'))
             self.assertEqual(sent, [dict(checks=['--check-for=82:unit=x', '--skip-check=82=slow']), dict(issues=[82])])
+            sent.clear()
+            answers = dict(ok=True, columns=['Todo'])
+            self.assertIn('takes cards from "Todo"', cx('--add', '83', '--board-status', 'Todo'))
+            self.assertEqual(sent, [dict(columns=['Todo']), dict(issues=[83])])
             sent.clear()
             answers = {'82': dict(ok=False, error='It has no check with the name x')}
             with self.assertRaisesRegex(supervisor.Problem, 'Not changed'):  # Then nothing is added.

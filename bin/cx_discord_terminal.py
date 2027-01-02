@@ -12,6 +12,7 @@ from cx_handoff import CLAUDE_VERSION, Handoff, claude_model
 
 DELIVERY_TIMEOUT = 10
 QUIET = 1  # Typing may reach the screen late. Start only after a pause.
+SETTLE = 10  # A slow terminal draws later, and long text in parts. Wait this long at most until it has drawn what was typed.
 # The upper rule can count hidden rows and show the name of the session.
 RULE = re.compile('(?=.{12})(?:─── ([↑↓]) (\\d+) more )?─{3,}(?: .+ ─+)?')
 GREY = 'brightblack', 'idx:240', '5f5f5f'  # Suggestions in the light themes
@@ -57,16 +58,17 @@ def command(text):
 def composer(screen):
     """Claude 2.1.358 draws the editor between two rules around its cursor.
 
-    A tall input scrolls. The upper rule then counts the hidden rows. Return the
-    visible text, whether a draft is stashed, and the total and hidden rows.
+    A tall input scrolls. The rules then count the hidden rows. Return the
+    visible text, whether a draft is stashed, the total rows, and the hidden
+    rows above and below.
     """
     lines = screen.display
     # The text is indented, so a line that someone typed is no rule.
     bars = [(i, match) for i, line in enumerate(lines) if (match := RULE.fullmatch(line.rstrip()))]
     if len(bars) < 2:
         return
-    (top, above), (bottom, _) = bars[-2:]
-    hidden = int(above[2]) if above[1] == '↑' else 0
+    (top, above), (bottom, under) = bars[-2:]
+    hidden, below = (int(rule[2]) if rule[1] == arrow else 0 for rule, arrow in ((above, '↑'), (under, '↓')))
     first = lines[top+1]
     if not top < screen.cursor.y < bottom or not first.startswith('  ' if hidden else '❯'):
         return
@@ -74,17 +76,16 @@ def composer(screen):
     if any(word in footer for word in ('cancel', 'confirm', 'select', 'accept suggestion', 'navigate', 'interrupt')):
         return
     draft = '\n'.join([first[1:].strip(), *(line.rstrip() for line in lines[top+2:bottom])])
-    if (screen.cursor.y, screen.cursor.x) == (top+1, 2) and not hidden:
+    if (screen.cursor.y, screen.cursor.x) == (top+1, 2) and not hidden and not below:
         # Claude dims a suggestion or greys it. The cursor can cover its first cell.
         rest = [screen.buffer[y][x] for y in range(top+1, bottom) for x in range(3 if y == top+1 else 0, screen.columns)]
         rest = [cell for cell in rest if cell.data.strip()]
         if rest and all(cell.dim or cell.fg in GREY for cell in rest):
             draft = ''
     if not draft.strip():
-        draft = ''  # A left-over blank line is no draft.
-    if not draft and screen.cursor.x != 2:
-        return
-    return draft, 'draft stashed' in ' '.join(lines[max(0, top-2):top]).lower(), bottom-top-1+hidden, hidden
+        # Left-over spaces and blank lines are no draft. A message goes behind them. But text can stand in the hidden rows.
+        draft = ' ' if hidden or below else ''
+    return draft, 'draft stashed' in ' '.join(lines[max(0, top-2):top]).lower(), bottom-top-1+hidden+below, hidden, below
 
 
 def codex_empty(screen):
@@ -167,9 +168,14 @@ def effort_picker(lines):
 
 
 class Picker:
-    """Claude Code 2.1.358. Never send Enter in a settings picker."""
-    def __init__(self, request, draft):
-        self.request, self.draft = request, draft
+    """Claude Code 2.1.358. Never send Enter in a settings picker.
+
+    Each picker leaves a line in the terminal. levels: what /effort has shown
+    for a model before, so that it is not opened just to read this again.
+    """
+    def __init__(self, request, draft, levels):
+        self.request, self.draft, self.levels = request, draft, levels
+        self.changed = False
         self.command, self.step = '/model', 'empty'
         self.expected = None
         self.committed = False
@@ -203,6 +209,7 @@ class Picker:
                     self.result.update(models=models, model=current, effort=level)
                     if self.request and (self.request['current'] != current or self.request['models'] != models
                                          or self.request['level'] != level):
+                        self.changed = True
                         raise Changed()
                 elif (models != self.result['models'] or items != self.order
                       or current != self.result['model'] or selected != self.expected):
@@ -267,6 +274,10 @@ class Picker:
             if len(last) != 2 or not last[1].lstrip(' ⎿').startswith(expected):
                 raise Changed()
         if self.command == '/model' and self.result['effort']:
+            known = self.levels.get(self.result['model'], [])
+            if self.result['effort'] in known and not self.request.get('effort'):
+                self.result['levels'] = known
+                return
             self.command, self.step, self.expected = '/effort', 'empty', None
             if self.draft:
                 return stash
@@ -288,9 +299,15 @@ class Delivery:
         self.due = time.monotonic() + QUIET
         return False
 
+    @staticmethod
+    def settled(renewal):
+        """Whether the screen has changed since the last typed text and is quiet again. Some text changes nothing."""
+        now = time.time()
+        return renewal.typed is None or not 0 <= now - renewal.typed < SETTLE or renewal.typed < renewal.heard <= now - QUIET
+
     def poll(self, bridge):
         now = time.monotonic()
-        if not self.owner and (now < self.due or not bridge.menu or not bridge.local or bridge.phone
+        if not self.owner and (now < self.due or not self.settled(bridge.renewal) or not bridge.menu or not bridge.local or bridge.phone
                                or bridge.terminal.pasting or bridge.terminal.input or bridge.escape):
             return
         try:
@@ -344,15 +361,17 @@ class Delivery:
         frame = None if bridge.menu.opened or bridge.help.opened else composer(screen)
         self.picker = None
         if 'picker' in request:
-            if not frame or frame[1] or (frame[0] and screen.cursor.x == 2):
+            first = screen.cursor.x == 2 and screen.display[screen.cursor.y].startswith('❯')
+            if not frame or frame[1] or (screen.cursor.x == 2 if frame[0] else not first):
                 # A settings change must not wait behind a dialog and then
-                # silently take effect when the user closes it.
+                # silently take effect when the user closes it. Its command
+                # has to start the line, also if only spaces are left there.
                 with plugin.update(self.root, timeout=0) as state:
                     self.checked(state)
                     path.unlink()
                     state['picker'] = dict(client=request['client'])
                 return
-            self.picker = Picker(request['picker'], frame[0])
+            self.picker = Picker(request['picker'], frame[0], request.get('levels') or {})
         elif not frame or (frame[0] and frame[1]):
             if not bridge.menu.opened and not bridge.help.opened:
                 path.with_suffix('.waiting').touch(mode=0o600)
@@ -368,7 +387,7 @@ class Delivery:
             self.parts.append(text + ' ' if text.endswith('\\') else text)
         # In a theme with other colours a suggestion looks like a draft with
         # the cursor at its start. Then the stash leaves it unchanged.
-        self.hint = draft if draft and screen.cursor.x == 2 and not stashed else None
+        self.hint = draft if draft and screen.cursor.x == 2 and not stashed and not any(frame[3:]) else None
         self.stashed = bool(draft or stashed)
         self.deadline = now + DELIVERY_TIMEOUT
         self.submitted = False
@@ -385,7 +404,9 @@ class Delivery:
         """Never submit a partial paste, a failed image or another editor's text."""
         if not frame:
             return False
-        draft, stashed, rows, hidden = frame
+        draft, stashed, rows, hidden, below = frame
+        if below:
+            return False  # The cursor stands at the end of what CX has pasted.
         if not self.pasted and draft and start and (stashed and self.stashed or not stashed and draft == self.hint):
             # CX holds the keyboard, so this is a suggestion. The paste replaces it.
             self.stashed = stashed
@@ -423,7 +444,7 @@ class Delivery:
                 if self.picker.step == 'dismissed':
                     reply['dismissed'] = True
                 elif self.picker.step == 'cancelled':
-                    reply['uncertain'] = self.picker.committed
+                    reply.update(uncertain=self.picker.committed, changed=self.picker.changed)
                 else:
                     reply['result'] = self.picker.result
                 state['picker'] = reply

@@ -142,8 +142,20 @@ GitHub enforces restrictions. CX applies its checks to its own merges.
   to supply a replacement list. GitHub's own requirements always apply.
 - **Every Actions run that starts on the PR's latest commit has to succeed**,
   including optional ones. CX treats a skipped run as never started only
-  when every job in it was skipped and listed as conditional. GitHub-required
-  jobs always have to pass. CX checks again after marking a draft ready.
+  when every job in it was skipped and has a condition. GitHub-required
+  jobs always have to pass.
+- **Jobs that do not run on drafts are fine.** CX reviews the draft, marks it
+  ready, and waits for these jobs before it merges. If your jobs have
+  `if: github.event.pull_request.draft == false`, add `ready_for_review` to the
+  `types` of `pull_request`, together with `opened`, `synchronize` and `reopened`.
+  Otherwise GitHub does not start them. CX then merges without them, or asks you to
+  close the pull request and open it again if GitHub requires them.
+- **A workflow that is switched off in the Actions tab** holds nothing up. The
+  plan names it. If GitHub requires one of its checks, CX still waits for it.
+  Then switch the workflow on, or remove the rule.
+- **A job can start so late that CX has merged already.** A last review then decides
+  whether the issue is complete, and sees what the job did. If a required check has
+  failed on the merged commit, CX asks you before it closes the issue.
 - **Allow merge commits.** CX uses no other merge method for issues.
 - **Required approvals** have to come from another person. CX waits for them.
 - **Merge queues are not supported.** CX stops before merging. Use `--no-merge`
@@ -348,7 +360,8 @@ cx workflows supervise QUEUE --stop                  # only stop the supervision
 alone what looks parked or taken: columns such as *Backlog*, *On hold*, *Blocked*, *In
 Progress* and *Done*. The start names the columns that it takes and the cards that it leaves.
 `--board-status "Todo,In Progress"` chooses the columns yourself, for example to go on with
-cards of an earlier script.
+cards of an earlier script. If you rename one of them on the board, it stays chosen. If one is gone, CX tells you.
+To choose others for a queue that runs: `cx workflows supervise QUEUE --board-status "Todo,Ready"`.
 
 New cards join within five minutes, or within half an hour if everything was done. CX moves
 its cards to the columns that your board has, such as *In Progress*, *In Review*, *Blocked*
@@ -643,6 +656,8 @@ goes on from there:
 
 - **`was closed on GitHub without a merge`** Open the pull request again, or cancel the issue.
 - **`has a merge queue`** or **`closes another issue`** Merge the pull request on GitHub.
+- **`GitHub does not run the required check`** The question says why and what to do, for
+  example mark the draft ready, or close the pull request and open it again.
 
 **Is the issue complete?** CX closes an issue after the merge, so the last review has to confirm
 that every requirement is met. If it does not, CX asks before it merges anything, and issues
@@ -772,7 +787,7 @@ If CX refuses, the message tells you why. The
 | `authentication failed` | Sign in with `cx --agent CLI --account NAME --login`, then recover |
 | `No Git author identity` | [Set name and email](#before-you-start), then recover |
 | `GitHub write outcome unresolved` | GitHub shows neither the new nor the old state yet. Try it again after two minutes. If it stays, check the outcome on GitHub |
-| `container missing` | The container was deleted. Check stopped workers and GitHub writes. For `waiting` or `needs-recovery`, run `cx workflows recover ID --reconciled --container-gone` to cancel. For other active states use `cx-workflow cancel ID` inside CX |
+| `container missing` | The container was deleted, so the workflow cannot continue. Check what it did on GitHub, then run the command that `cx workflows status ID` names. It [cancels or removes](WORKFLOWS-REFERENCE.md#restarted-and-missing-containers) the workflow |
 
 <a id="abandoning-an-unresolved-native-worker"></a>
 

@@ -178,7 +178,7 @@ def launches(root):
     """Terminal sessions that the launcher noted, with the time that they ran."""
     found, boot = [], boot_time()
     for file in Path(root).glob('launch-*.json'):
-        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
             item = json.loads(file.read_text()[:65536])
             began = None if item['ended'] else process_start(int(item['pid']))
             # The launcher starts before its note. A later process reuses the ID.
@@ -196,7 +196,7 @@ def close_notes(root, seen, now):
     """Note the end of terminals that were killed. seen keeps since when each one is gone."""
     gone, boot = {}, boot_time()
     for file in Path(root).glob('launch-*.json'):
-        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
             item = json.loads(file.read_text()[:65536])
             began = None if item['ended'] else process_start(int(item['pid']))
             if item['ended'] or began is not None and began <= item['started'] + 2:
@@ -343,6 +343,7 @@ class Driver:
         self.ownership = asyncio.Lock()
         self.released = False
         self.asks = {}
+        self.known_settings = None  # Model settings that change_model compares with the assistant itself
         self.errors = collections.deque(maxlen=20)
         self.tasks = []
         self.last_used = time.monotonic()

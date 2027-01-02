@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import shutil
 import socket
 import socketserver
 import subprocess
@@ -347,6 +348,79 @@ os.read(0, 1)
         self.assertEqual([row['id'] for row in expanded], [B, A])
         self.assertTrue(expanded[1]['workflow_owned'])
 
+    def test_a_queue_stands_below_the_conversation_that_handed_it_over(self):
+        other, batch = '55555555-5555-4555-8555-555555555555', '66666666-6666-4666-8666-666666666666'
+        native = [dict(agent='codex', id=A, name='Main', updated=1), dict(agent='codex', id=other, name='Other', updated=1)]
+        def issue(number, status='ready', **more):
+            wid = f'{number:08}-2222-4222-8222-222222222222'
+            return dict(dict(id=wid, platform='codex', context='c', title=f'issue-{number}', status=status, batchId=batch, startingSession=A, updated=number, authorizedAt=number,
+                             sessions=[dict(agent='codex', id=f'{number:08}-3333-4333-8333-333333333333', role='coordinator')]), **more)
+        def rows(projections, *expanded, **options):
+            return grouped(native, projections, set(expanded), lambda row: True, lambda row: row['name'], **options)
+        shown = lambda found: [(row.get('depth', 0), row.get('kind'), row['name']) for row in found]
+        main, queue = ('codex', A), ('queue', 'c', batch)
+        # One issue alone stands below the conversation without a row for its queue.
+        one = rows([issue(38)])
+        self.assertEqual(shown(one), [(0, None, 'Main'), (0, None, 'Other')])
+        self.assertEqual((one[0]['tree'], one[0]['workflow_status'], one[0]['started']), (main, 'ready', 38))
+        self.assertEqual(shown(rows([issue(38)], main)), [(0, None, 'Main'), (1, None, '[Batch 66666666] issue-38'), (0, None, 'Other')])
+        # Before its coordinator starts, the issue is there as well.
+        self.assertEqual(shown(rows([issue(38, sessions=[])], main))[1], (1, 'workflow', '[Batch 66666666] issue-38'))
+        # Several issues keep their one row. Each level opens on its own.
+        several = [issue(38, unread=True), issue(37, 'completed'), issue(39, sessions=[])]
+        closed = rows(several)
+        self.assertEqual(shown(closed), [(0, None, 'Main'), (0, None, 'Other')])
+        self.assertEqual((closed[0]['workflow_status'], closed[0]['phase'], closed[0]['started'], closed[0]['unread']), ('open', '', 37, True))
+        self.assertNotIn('unread', closed[1])
+        name = 'Queue 66666666 · 2 waiting · 1 ended'
+        self.assertEqual(shown(rows(several, main)), [(0, None, 'Main'), (1, 'queue', name), (0, None, 'Other')])
+        opened = rows(several, main, queue, several[0]['id'])
+        self.assertEqual([(depth, kind) for depth, kind, _ in shown(opened)], [(0, None), (1, 'queue'), (2, 'workflow'), (2, 'workflow'), (3, None), (2, 'workflow'), (0, None)])
+        # Once all have ended, the time stands still. The times of older workflows can have another form.
+        ended = [issue(37, 'completed', authorizedAt='2026-02-01T00:00:00Z', reportedAt='2026-02-01T01:00:00Z'), issue(38, 'cancelled', authorizedAt=1769904000+1800, reportedAt=1769904000+7200)]
+        for row in rows(ended, main)[:2]:
+            self.assertEqual((row.get('workflow_status') or row['status'], elapsed_seconds(row['started'], row['ended'])), ('ended', 7200))
+        self.assertIsNone(rows([*ended, issue(39)])[0]['ended'])
+        self.assertIsNone(rows([issue(37, authorizedAt='odd'), issue(38)])[0]['started'])
+        # A single workflow of the same conversation stands beside the queue.
+        self.assertEqual([row[:2] for row in shown(rows([*several, issue(7, batchId=None)], main))], [(0, None), (1, 'queue'), (1, None), (0, None)])
+        # The conversation does not hold any of it if it is unknown, in another view, or itself part of a workflow.
+        for projections in ([issue(38, startingSession=None), issue(39, startingSession=None)], [issue(38, archived=True), issue(39, archived=True)],
+                            [issue(38), issue(39), issue(40, batchId=None, startingSession=None, sessions=[dict(agent='codex', id=A, role='coordinator')])]):
+            self.assertIn((0, 'queue', 'Queue 66666666 · 2 waiting'), shown(rows(projections, main)))
+        # A queue is never split, also if only some of its issues are cleaned up.
+        self.assertEqual([row[:2] for row in shown(rows([issue(38), issue(39, archived=True)], main))], [(0, None), (1, 'queue'), (0, None)])
+
+    def test_an_older_queue_finds_its_conversation_in_the_record_of_the_supervisor(self):
+        batch = '66666666-6666-4666-8666-666666666666'
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CX_ENV_HOME=tmp):
+            home = Path(tmp)/'data'
+            registry, queues = home/'workflows'/('a'*64), home/'supervisor'
+            for directory in (registry, queues):
+                directory.mkdir(parents=True, mode=0o700)
+                directory.parent.chmod(0o700)
+            file, queue = registry/(B+'.json'), queues/(batch+'.json')
+            value = dict(schema=1, id=B, context='a'*64, platform='codex', sessions=[], status='ready', title='Task', updated=1, batchId=batch, authorizedAt=1)
+            def starting(record, **more):
+                for path, content in ((file, dict(value, **more)), (queue, record)):
+                    path.write_text(content if isinstance(content, str) else json.dumps(content))
+                    path.chmod(0o600)
+                before = file.read_bytes()
+                row, = read_all_projections(home)
+                self.assertEqual(file.read_bytes(), before)  # Only the display knows it.
+                return row.get('startingSession')
+            self.assertEqual(starting(dict(session='codex:'+A)), A)
+            self.assertEqual(starting(dict(session='codex:'+A), startingSession=C), C)
+            for record in (dict(session='claude:'+A), dict(session='codex:x'), dict(session=None), dict(), [], 'no json'):
+                self.assertIsNone(starting(record), record)
+            self.assertIsNone(starting(dict(session='codex:'+A), batchId='../'+batch))
+            self.assertIsNone(starting(dict(session='codex:'+A), batchId=None))
+            starting(dict(session='codex:'+A))
+            queue.chmod(0o644)
+            self.assertIsNone(read_all_projections(home)[0].get('startingSession'))
+            queue.unlink()
+            self.assertIsNone(read_all_projections(home)[0].get('startingSession'))
+
     def test_private_projection_context_and_authoritative_ownership(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -535,6 +609,80 @@ os.read(0, 1)
                             self.assertIn('CX checks that the earlier worker has stopped', display['summary'])
                             self.assertEqual('giving up its turn' in display['summary'], pending)
                             self.assertNotIn('resume', display)
+
+    def test_a_deleted_container_names_only_what_works(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
+            root, instance, name = Path(directory), 'a'*32, 'cx-workflow-'+'a'*32
+            store = root/'workflows'/B
+            store.mkdir(parents=True)
+            registry, marker = root/(B+'.service.json'), store/'host-service.json'
+            registry.write_text(json.dumps(dict(id=B, instance=instance, container=name, store=host.store_identity(directory))))
+            marker.write_text(json.dumps(dict(instance=instance)))
+            (store/'events.jsonl').touch()
+            gone = SimpleNamespace(returncode=1, stdout='', stderr='Error: No such object: '+name)
+            cancels, removes = 'cx workflows recover '+B+' --reconciled --container-gone', 'cx workflows remove '+B
+            review, work = dict(id=C, nativeSpawn=dict(phase='review')), dict(id=C, nativeSpawn=dict(phase='implement', child=A))
+            for status, active, listed, expected, left in (
+                    ('needs-recovery', review, True, cancels, None), ('needs-recovery', work, True, removes, None), ('needs-recovery', None, False, removes, 'host-restart.json'),
+                    ('waiting', None, False, cancels, None), ('waiting', None, False, removes, 'control.json'), ('ready', review, False, removes, None),
+                    ('paused', None, False, removes, None), ('blocked', None, False, removes, None), ('waiting-for-user', None, False, removes, None)):
+                row = dict(schema=1, id=B, platform='codex', title='task', status=status, updated=1, brief=dict(task='task', platform='codex'), context='a'*64,
+                           active=active, action=active and C, unresolvedChild=active is work)
+                for file in (root/(B+'.json'), store/'state.json'):
+                    file.write_text(json.dumps(row))
+                for file in (root/(B+'.json'), store/'state.json', registry, marker):
+                    file.chmod(0o600)
+                    os.utime(file, (10, 10))
+                if left:  # CX cancels nothing as long as this is there.
+                    (store/left).write_text('{}')
+                with self.subTest(status=status, active=active, left=left):
+                    with patch.object(host.subprocess, 'run', return_value=gone), patch('sys.stdout', new_callable=io.StringIO) as output:
+                        host.control(directory, 'status', B)
+                        shown = [json.loads(output.getvalue())]
+                        for operation in ('pause', 'cancel', 'resume'):
+                            with self.assertRaisesRegex(ValueError, 'container missing.*remove ID'):
+                                host.control(directory, operation, B)
+                    if listed:
+                        with patch('subprocess.check_output', return_value=b'') as docker:
+                            shown += [*read_projections(directory, 'a'*64), *host.snapshots(root, False, '')[0]]
+                            self.assertEqual(docker.call_count, 2)  # Once for each list
+                            os.utime(registry)  # A new one can still be on its way, and a silent Docker says nothing.
+                            self.assertNotIn('deleted', read_projections(directory, 'a'*64)[0]['summary'])
+                            os.utime(registry, (10, 10))
+                            docker.side_effect = OSError
+                            self.assertNotIn('deleted', read_projections(directory, 'a'*64)[0]['summary'])
+                    for display in shown:
+                        self.assertEqual(display['nextCommand'], expected)
+                        self.assertIn('container of this workflow was deleted', display['summary'])
+                    if expected == cancels:  # It does what it promises.
+                        with patch.object(host.subprocess, 'run', return_value=gone):
+                            self.assertEqual(host.control(directory, 'recover', B, reconciled=True, container_gone=True), 0)
+                        self.assertEqual(json.loads((store/'state.json').read_text())['status'], 'cancelled')
+                    if left:
+                        with patch.object(host.subprocess, 'run', return_value=gone), self.assertRaisesRegex(ValueError, 'Unresolved workflow marker: '+left):
+                            host.control(directory, 'recover', B, reconciled=True, container_gone=True)
+                        (store/left).unlink()
+
+    def test_menu_and_list_see_what_a_deleted_container_left(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CX_ENV_HOME=tmp), patch('subprocess.check_output', return_value=b''):
+            store, data = Path(tmp)/'named+one', Path(tmp)/'data'
+            context = hashlib.sha256(os.fsencode(data)+bytes(1)+os.fsencode(store)).hexdigest()
+            registry, root = data/'workflows'/context, store/'workflows'/B
+            for directory in (registry, root):
+                directory.mkdir(parents=True, mode=0o700)
+                directory.parent.chmod(0o700)
+            projection = dict(id=B, schema=1, context=context, authorizedAt='2026-01-01T00:00:00Z', platform='codex', status='needs-recovery', updated=123, title='Task')
+            state = dict(id=B, status='needs-recovery', brief=dict(platform='codex', task='Task'), active=None)
+            for file, value in ((root/'state.json', state), (registry/(B+'.json'), projection), (registry/(B+'.service.json'), dict(instance='a'*32)), (root/'host-service.json', dict(instance='a'*32))):
+                file.write_text(json.dumps(value))
+                file.chmod(0o600)
+                os.utime(file, (10, 10))
+            for left, expected in ((None, 'cx workflows recover '+B+' --reconciled --container-gone'), ('host-restart.json', 'cx workflows remove '+B)):
+                if left:
+                    (root/left).write_text('{}')
+                (item,), _ = host.snapshots(store, False, '')
+                for display in (read_all_projections(data)[0], item):
+                    self.assertEqual(display['nextCommand'], expected)
 
     def test_intent_consumed_before_child_registration(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CX_ENV_HOME=tmp):
@@ -1220,6 +1368,11 @@ class RevisionHostTests(unittest.TestCase):
         self.assertEqual(ready((1, 'pending', {}), (2, 'pending', dict(retryAt=5)), (3, 'pending', dict(dependencies=[1])), (4, 'pending', dict(parked=True)), (5, 'running', {}), wait(6, 1), outside('#8'), supervised=True), [True, True, False, False, False, False, False])
         snapshot = lambda **values: [(rows((1, 'pending', {}), **values), host.batch_snapshot(self.root, C))[1][name] for name in ('places', 'max')]
         self.assertEqual((snapshot(parallel=True, max=5), snapshot(parallel=True, max=5, places=0), snapshot(max=5)), ([None, 5], [0, 5], [None, 1]))
+        # An issue that waits shows the limits that it will get.
+        rows((1, 'pending', {}), (2, 'pending', {}), shared=['--limits=standard', '--limits=marathon', '--limits-for=2=extended', '--limits-for=x', '--project=/p'])
+        self.assertEqual([row['tier'] for row in host.batch_snapshot(self.root, C)['issues']], ['marathon', 'extended'])
+        rows((1, 'pending', {}))
+        self.assertEqual(host.batch_snapshot(self.root, C)['issues'][0]['tier'], 'standard')
 
     def test_restarted_batch_preserves_child_inspection(self):
         root = self.root/'workflows'
@@ -1446,8 +1599,9 @@ class RevisionHostTests(unittest.TestCase):
             outcome = dict(revision=5, status='paused')
             with self.assertRaisesRegex(ValueError, 'at the same time'):
                 give()
-            for outcome in (ValueError(host.STOPPED_REVISION), ValueError(host.MISSING)):
-                with self.assertRaisesRegex(ValueError, 'recover '+A+' --reconciled'):
+            for outcome, reason in ((ValueError(host.STOPPED_REVISION), 'recover '+A+' --reconciled'),
+                                    (ValueError(host.MISSING), 'container missing. It cannot continue.*cx workflows remove ID')):
+                with self.assertRaisesRegex(ValueError, reason):
                     give()
             # A running batch takes the issue back. An older one has to end first.
             save(batchId=C, batchContinue=True)
@@ -2307,6 +2461,75 @@ class RemovalTests(unittest.TestCase):
         self.assertFalse(directory.exists())
         self.assertEqual(self.history, {('codex', other)})
 
+    def test_a_conversation_takes_its_older_queue_along(self):
+        import fcntl, uuid
+        second, batch, foreign = (str(uuid.uuid4()) for _ in range(3))
+        def prepare():
+            self.workflow(starter=None, batchId=batch)
+            self.workflow(second, None, None, batchId=batch)
+            self.history.add(('codex', A))
+            directory = self.store/'workflows'/'batches'/batch
+            directory.mkdir(parents=True)
+            (directory/'state.json').write_text(json.dumps(dict(id=batch, status='finished', plan=[dict(workflowId=i) for i in (B, second)])))
+            queues = self.home/'supervisor'
+            queues.mkdir(mode=0o700, exist_ok=True)
+            for name, session in ((batch, 'codex:'+A), (foreign, 'codex:'+C)):
+                (queues/(name+'.json')).write_text(json.dumps(dict(id=name, session=session, active=True, places=2)))
+                (queues/(name+'.json')).chmod(0o600)
+            return directory, lambda name: json.loads((queues/(name+'.json')).read_text())
+        directory, queue = prepare()
+        self.assertCountEqual(self.request()['workflows'], [B, second])
+        self.assertTrue(queue(batch)['active'])  # A look at the plan changes nothing.
+        self.assertFalse(self.remove()['warnings'])
+        self.assertFalse(directory.exists())
+        self.assertEqual(self.deleted, [C, A])
+        # The supervisor does not look for it any more, and keeps the other one.
+        self.assertEqual((queue(batch)['active'], queue(batch)['places'], queue(foreign)['active']), (False, None, True))
+        self.assertEqual(json.loads((self.home/'supervisor'/(batch+'.events.jsonl')).read_text())['by'], 'deletion')
+        # While the supervisor is busy with it, the deletion is done and says what is left to do.
+        directory, queue = prepare()
+        original = self.delete.release_queue
+        with open(self.home/'supervisor'/(batch+'.lock'), 'a') as gate, patch.object(self.delete, 'release_queue', lambda home, name: original(home, name, .1)):
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            answer = self.remove()
+            self.assertIn(f'cx workflows supervise {batch[:8]} --stop', answer['left'][0])
+            self.assertEqual(answer['warnings'], answer['left'])
+        self.assertFalse(directory.exists())
+        self.assertTrue(queue(batch)['active'])
+        # One workflow alone does not end the queue of the others.
+        directory, queue = prepare()
+        self.remove(B, workflow=True)
+        self.assertTrue(directory.exists() and queue(batch)['active'])
+        # A damaged record does not stop the deletion halfway.
+        file = self.home/'supervisor'/(batch+'.json')
+        file.write_text(json.dumps(dict(queue(batch), sequence='7')))
+        self.assertIn('--stop', self.remove()['left'][0])
+        # Without its environment, a queue has nothing left either.
+        directory, queue = prepare()
+        kept = self.store.rename(self.store.with_name('kept'))
+        self.assertFalse(self.remove()['left'])
+        self.assertFalse(queue(batch)['active'])
+        shutil.rmtree(kept)
+        directory, queue = prepare()
+        # A queue that another conversation handed over stays.
+        (self.home/'supervisor'/(batch+'.json')).write_text(json.dumps(dict(id=batch, session='codex:'+foreign, active=True)))
+        self.assertFalse(self.request()['workflows'])
+
+    def test_single_workflows_of_a_queue_are_released_with_the_last_one(self):
+        import uuid
+        other, missing = str(uuid.uuid4()), str(uuid.uuid4())
+        self.workflow()
+        self.workflow(other, A, None)
+        queues = self.home/'supervisor'
+        queues.mkdir(mode=0o700)
+        file = queues/(B+'.json')
+        file.write_text(json.dumps(dict(id=B, kind='workflows', workflows=[B, other, missing], active=True)))
+        file.chmod(0o600)
+        self.remove(other, workflow=True)
+        self.assertTrue(json.loads(file.read_text())['active'])  # One is left.
+        self.remove()
+        self.assertFalse(json.loads(file.read_text())['active'])
+
     def test_independent_archived_claude_release(self):
         root = self.workflow(agent='claude')
         self.history.discard(('claude', A))
@@ -2380,6 +2603,93 @@ class RemovalTests(unittest.TestCase):
             marker.write_text(json.dumps(dict(workflowId=B, sessionContainer='cx-1-2/'+'a'*32)))
             state.write_text(json.dumps(dict(id=B, brief=dict(platform='codex'), status='interrupted')))
             self.assertIsNone(native_claim(self.home, 'codex', C, self.env))
+
+    def test_a_start_marker_without_its_workflow_ends_with_its_container(self):
+        from cx_workflows import start_end
+        claims = self.home/'history/codex/cx-workflow-owned'
+        claims.mkdir(mode=0o700, parents=True)
+        owner, name, longest = 'f'*8+'-1111-4111-8111-111111111111', 'cx-1-2', 14400+300
+        def marker(session, began=1000):
+            file = claims/(C+'.starting')
+            file.unlink(missing_ok=True)
+            file.write_text(json.dumps(dict(workflowId=owner, sessionContainer=session)))
+            file.chmod(0o600)
+            os.utime(file, (began, began))
+            return file
+        def end(file, result, now=10**6):
+            with patch('cx_workflows.subprocess.run', **(dict(side_effect=result) if isinstance(result, Exception) else dict(return_value=result))), \
+                    patch('cx_workflows.time.time', return_value=now):
+                return start_end(file, self.env)
+        result = lambda code, out='', err='': SimpleNamespace(returncode=code, stdout=out, stderr=err)
+        batch = name+'/'+'a'*32
+        # Without a container in the marker: its service names the workflow. A batch or a session does not, so what was there before counts.
+        row = lambda second, service, batch, command: f'1970-01-01 00:{second//60:02}:{second%60:02} +0000 UTC\t{service}\t{batch}\t"tini -- {command}"\n'
+        others = (row(900, 'a'*32, '', 'cx-entrypoint --cx-workflow-service '+A) + row(1100, '', 'b'*32, 'cx-entrypoint --cx-session codex')
+                  + row(900, '', '', 'postgres'))
+        kept_lines = [row(1100, 'a'*32, '', 'cx-entrypoint --cx-workflow-service '+owner), row(900, '', 'b'*32, 'cx-entrypoint --cx-workflow-control issues'),
+                      row(900, '', '', 'cx-entrypoint --cx-session codex'), 'odd\t\tb\tx\n', 'odd\n']
+        for session, gone, kept in [(batch, result(1, err='Error: No such object: '+name), [result(0, 'true'), result(0, 'false'), result(1, err='Cannot connect to the Docker daemon'), OSError()]),
+                                    (None, result(0, others), [result(0, others+line) for line in kept_lines] + [result(1), OSError()])]:
+            with self.subTest(session=session):
+                file = marker(session)
+                # Without proof, CX keeps refusing.
+                self.assertEqual([end(file, answer) for answer in kept], [None]*len(kept))
+                # Later conversations never belong to it. A later look does not move the end.
+                self.assertEqual(end(file, gone), 1000+longest)
+                self.assertEqual([end(marker(session), gone, 1500), end(file, gone, 10**7)], [1500, 1500])
+        self.assertIsNone(end(marker('odd'), result(1, err='Error: No such object: odd')))
+        # A folder of the workflow without a readable state is no proof that it is gone.
+        (self.store/'workflows'/owner).mkdir(parents=True)
+        self.assertIsNone(end(marker(batch), result(1, err='Error: No such object: '+name)))
+
+    def test_a_conversation_from_another_folder_is_free_during_a_start(self):
+        from cx_workflows import native_claim, start_message
+        # Docker does not answer here. A real one could confirm that this start is over.
+        silent = patch('cx_workflows.subprocess.run', side_effect=OSError())
+        silent.start()
+        self.addCleanup(silent.stop)
+        worktree = f'/cx-env/workflows/{B}/worktree'
+        for agent in ('codex', 'claude'):
+            history = self.home/'history'/agent
+            claims = history/'cx-workflow-owned'
+            claims.mkdir(mode=0o700, parents=True)
+            marker = claims/(C+'.starting')
+            marker.write_text(json.dumps(dict(workflowId=B)))
+            marker.chmod(0o600)
+            os.utime(marker, (10, 10))
+            directory = history/('sessions/2026/01/01' if agent == 'codex' else 'projects/example')
+            directory.mkdir(parents=True)
+            file = directory/(('rollout-2026-01-01T00-00-00-' if agent == 'codex' else '')+A+'.jsonl')
+
+            def first(cwd, identity=A):
+                if agent == 'codex':
+                    return json.dumps(dict(type='session_meta', payload=dict(id=identity, cwd=cwd)))+'\n'
+                return json.dumps(dict(type='mode', sessionId=identity))+'\n'+json.dumps(dict(type='user', sessionId=identity, cwd=cwd))+'\n'
+            later = json.dumps(dict(type='user', sessionId=A, cwd='/workspace', payload=dict(cwd='/workspace')))+'\n'
+            claim = lambda: native_claim(self.home, agent, A, self.env)
+            for text, free in ((first('/workspace'), True), (first('/workspace')+first(worktree), True), ('', False), (first('/workspace')[:-1], False),
+                               (first(worktree)+later, False), (first(worktree+'/src'), False), (first('/workspace', C), False), (first(None), False),
+                               ('no JSON\n'+first('/workspace'), False), ('[]\n'+first('/workspace'), False)):
+                with self.subTest(agent=agent, text=text[:120]):
+                    file.write_text(text)
+                    self.assertIs(claim(), False if free else None)
+                    self.assertEqual(B[:8] in start_message(self.home, agent, A, self.env), not free)
+            file.write_text(first('/workspace'))
+            self.assertIs(claim(), False)
+            # A second file, a link, a marker that cannot be read and an explicit owner keep the rule.
+            second = file.with_name(file.name.replace(A, A+'_'+C)) if agent == 'codex' else history/'projects/other'/file.name
+            second.parent.mkdir(exist_ok=True)
+            second.write_text(first(worktree))
+            self.assertIsNone(claim())
+            second.unlink()
+            second.symlink_to(file)
+            self.assertIsNone(claim())
+            second.unlink()
+            marker.write_text('{}')
+            os.utime(marker, (10, 10))
+            self.assertIsNone(claim())
+            (claims/(A+'.json')).touch()
+            self.assertIs(claim(), True)
 
     def test_killed_start_protects_only_possible_transcripts(self):
         from cx_workflows import native_claim

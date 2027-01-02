@@ -128,12 +128,15 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
       const s=r.saved(),[event]=r.events();assert.equal(r.events().length,1);assert.equal(s.active,null);assert.equal(s.status,'ready');assert.equal(s.next,'review');assert.equal(s.corrections,2);assert.equal(s.nativeAbandonment.window,window);
       assert.equal(event.window,window);assert.equal(event.platform,'codex');assert.deepEqual(event.slots,[{name:'implementer',consumed:true,toolUseId:f.event.tool_use_id,started:window!=='before-native-start',stopped:null}]);assert.equal(event.liveness.launcherLive,false);
       assert.deepEqual(fs.readFileSync(f.intent),before);await assert.rejects(r.recover('--abandon-native'),/No native worker action/);assert.equal(r.events().length,1);
+      // The coordinator and the next dispatch hear that nobody is left to wait for. Nobody else has to know.
+      const {prompt}=require('../container/cx-workflow'),next={...s,active:{id:randomUUID(),phase:'implement'}},told=role=>/every agent from it has ended.*Never wait for it/.test(prompt(next,role,{head:config.head}));
+      assert.deepEqual(['coordinator','dispatcher','implementer','reviewer'].map(told),[true,true,false,false]);
     }}finally{process.env=saved;}});
   await check('single Codex valid completion refuses abandonment and recovers to review',async()=>{const saved={...process.env};try{
     const f=fixture(),r=recoverable();assert.equal(call(f.event).status,0);const child=randomUUID(),proof={child,coordinator,toolUseId:f.event.tool_use_id,parentTurn:randomUUID(),childTurn:randomUUID()};
     common.atomic(path.join(path.dirname(file),'completion.json'),{schema:1,workflow,action:config.action,revision:1,coordinator,child,toolUseId:f.event.tool_use_id,proof,report:'bounded handoff'});
     r.interrupt({child,childCompleted:true,parentCompleted:true,completionProof:proof});await assert.rejects(r.recover('--abandon-native'),/resolved/);
-    await r.recover();const s=r.saved();assert.equal(s.active,null);assert.equal(s.implemented,true);assert.equal(s.next,'review');assert.equal(r.events().length,0);
+    await r.recover();const s=r.saved();assert.equal(s.active,null);assert.equal(s.implemented,true);assert.equal(s.next,'review');assert.equal(s.endedAgents,undefined);assert.equal(r.events().length,0);
   }finally{process.env=saved;}});
   await check('single Codex ordinary recovery re-reads completion evidence and reaches review',async()=>{const saved={...process.env};try{
     const runtime=require('../container/cx-workflow'),f=fixture(),r=recoverable(),context={head:state.active.head,feedback:undefined,decisions:''};
@@ -207,7 +210,9 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
         native.verifyCompletion=async()=>{verified=true;if(!proven)throw Error('Native completed turn evidence unavailable');return {child,coordinator,toolUseId:'stall',parentTurn:randomUUID(),childTurn:randomUUID()};};
         try{
           if(proven){
-            await runtime.native(state,'dispatcher',context);
+            state.endedAgents=true;
+            await runtime.native(state,'dispatcher',context);  // The proof needs the same prompt until the end.
+            assert.equal(state.endedAgents,undefined);
             assert.equal(native.completion(state).child,child);
             const snapshot=JSON.parse(fs.readFileSync(path.join(root,workflow,'output.json')));
             assert.deepEqual(snapshot,{action:config.action,children:[{participant:child,text:'worker [REDACTED]\n'}]});

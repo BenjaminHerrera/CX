@@ -137,8 +137,13 @@ check('workflow launcher finds a repository anywhere below the shared folders',(
   fs.mkdirSync(path.dirname(saved),{recursive:true,mode:0o700});fs.writeFileSync(saved,libs+'\n',{mode:0o600});
   const store=/^Path: (.*)$/m.exec(ok(['env','which',space]).stdout)[1],state=path.join(store,'workflows/batches',batchId);
   fs.mkdirSync(state,{recursive:true,mode:0o700});fs.writeFileSync(path.join(state,'state.json'),JSON.stringify({id:batchId,identity:{platform:'codex',account:'alpha'}}));
-  ok(['workflows','issues','--resume',batchId,'--project',space,'--authorize']);
+  ok(['workflows','issues','--resume',batchId,'--project',space,'--authorize'],{CX_DISCORD_STARTER:batchId});
   assert.ok(mounts(last()).includes('type=bind,src='+libs+',dst=/workspace/cx-external/my_libs'));
+  assert.ok(!last().some(item=>item.startsWith('CODEX_THREAD_ID=')));  // A batch keeps the conversation that it was started from.
+  for(const [extra,wanted] of [[{},[]],[{CX_DISCORD_STARTER:'x'},[]],[{CX_DISCORD_STARTER:batchId},['CLAUDE_CODE_SESSION_ID='+batchId]]]){
+    ok(['workflows','issues','7','--project',space,'--cli','claude','--account','work','--authorize'],extra);
+    assert.deepEqual(last().filter(item=>/^(?:CODEX_THREAD_ID|CLAUDE_CODE_SESSION_ID)=/.test(item)),wanted);
+  }
   ok(['--cx-batch-control',space,'codex','alpha',batchId,'stopped','recover','x']);
   assert.ok(mounts(last()).includes('type=bind,src='+libs+',dst=/workspace/cx-external/my_libs'));
   // The same for the login of a supervised queue: a shell or a bot without CX_GH_TOKEN_FILE must not start it without one.
@@ -175,8 +180,11 @@ check('batch launcher detaches the host, resumes in the same project and renders
     const stop=path.join(temp,'stop-'+command[1]);
     let lock;
     try {
-      const started=ok([...command,'--background','--authorize'],{CX_TEST_STOP:stop});
+      const conversation='55555555-5555-4555-8555-555555555555';
+      const started=ok([...command,'--background','--authorize'],{CX_TEST_STOP:stop,CX_DISCORD_STARTER:conversation});
       const docker=last();
+      // Sessions shows the work below the conversation that asked for it.
+      assert.ok(docker.includes('CODEX_THREAD_ID='+conversation),command[1]);
       const mount=docker.find(a=>a.endsWith(',dst=/cx-env')).split('src=')[1].split(',')[0];
       lock=path.join(mount,'workflows','batches',id,'consumer.lock');
       assert.equal(JSON.parse(started.stdout).id,id);

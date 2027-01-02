@@ -63,7 +63,7 @@ const BUILT_IN = ['offline', 'docs', 'diff'];
 // Inputs are normalized by the dispatcher. Only explicit issue process notes
 // belong in processNotes, never linked material or comment suggestions.
 function resolvePreset({repository, issue, title, base, baseBranch, platform,
-  offline = false, docs = false, ciChecks = [], requiredChecks = [], discovery, unavailableRules, inferChecks,
+  offline = false, docs = false, ciChecks = [], requiredChecks = [], discovery, draftWorkflows = [], unavailableRules, inferChecks,
   host = {}, project = {}, processNotes = {}, flags = {}, owner = {}, skipChecks = [], maybeSkip = []}) {
   if (!validText(title) || !validText(repository) || !validText(baseBranch) ||
       !Number.isSafeInteger(issue) || issue < 1 || typeof base !== 'string' || !/^[a-f0-9]{40}$/.test(base))
@@ -163,7 +163,7 @@ function resolvePreset({repository, issue, title, base, baseBranch, platform,
     exclusions.push('Sensitive path ' + path);
     sources['path.' + path] = source;
   }
-  return {discovery, unavailableRules, platform: cli, ...(settings.tier !== 'standard' && {tier:settings.tier}), ...Object.fromEntries(Object.keys(limits).filter(key => settings[key] !== undefined).map(key => [key, settings[key]])), ...(settings.maxParallel && {maxParallel:settings.maxParallel}), ...execution, dispatch: settings.dispatch, cleanup, dryRun, maxRounds, stopAt, report, github, actions,
+  return {discovery, ...(draftWorkflows.length && {draftWorkflows}), unavailableRules, platform: cli, ...(settings.tier !== 'standard' && {tier:settings.tier}), ...Object.fromEntries(Object.keys(limits).filter(key => settings[key] !== undefined).map(key => [key, settings[key]])), ...(settings.maxParallel && {maxParallel:settings.maxParallel}), ...execution, dispatch: settings.dispatch, cleanup, dryRun, maxRounds, stopAt, report, github, actions,
     checks: [...checks.values()], ...(skipChecks.length && {skippedChecks:[...skipChecks]}), exclusions, allowed, sources};
 }
 

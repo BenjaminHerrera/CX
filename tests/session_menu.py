@@ -214,6 +214,20 @@ class MenuTests(unittest.TestCase):
         self.assertIsNone(self.menu.active)
         self.bridge.spawn.assert_called_once()
 
+    def test_a_new_conversation_does_not_wait_for_the_list(self):
+        self.menu.start_if_empty = True
+        for operation, started in (('archive', False), ('remove', False), ('list', True)):
+            with self.subTest(operation=operation):
+                self.menu.worker, self.menu.operation = Mock(), operation
+                self.menu.handle(b'n')
+                self.assertEqual((self.bridge.spawn.called, self.menu.opened), (started, not started))
+        # The list arrives later and changes nothing in the new conversation.
+        new = self.bridge.local
+        self.poll_response({'rows': []})
+        self.assertIsNone(self.menu.worker)
+        self.assertIs(self.bridge.local, new)
+        self.bridge.spawn.assert_called_once()
+
     def test_pagination_deletion_refresh_and_empty_state(self):
         self.menu.rows = [dict(self.menu.rows[0], id=f'{i:08x}-1111-4111-8111-111111111111') for i in range(50)]
         self.menu.handle(b'\x1b[6~')
@@ -1340,13 +1354,29 @@ class WorkflowMenuTests(unittest.TestCase):
                                title='Issue '+str(n), status='ready',
                                sessions=[dict(agent='codex', id=wid, role='coordinator')])
                           for n, wid in enumerate([OTHER, '44444444-4444-4444-8444-444444444444'])]
-        menu.query = batch
         menu.replace(menu.rows)
-        self.assertEqual([row['id'] for row in menu.rows], [ID, *(w['id'] for w in menu.workflows)])
-        for row in menu.rows[1:]:
+        main = next(index for index, row in enumerate(menu.rows) if row['agent'] == 'codex' and row['id'] == ID)
+        below = lambda: [(row.get('depth', 0), row.get('kind') or row.get('role')) for index, row in enumerate(menu.rows) if index == main or row.get('depth')]
+        self.assertEqual(below(), [(0, None)])
+        # The conversation opens its queue, the queue its issues, and each issue its sessions.
+        menu.cursor = main
+        menu.handle(b'+')
+        self.assertEqual(below(), [(0, None), (1, 'queue')])
+        menu.cursor = main+1
+        menu.handle(b'\r')
+        self.assertEqual(below(), [(0, None), (1, 'queue'), (2, 'workflow'), (2, 'workflow')])
+        menu.cursor = main+2
+        menu.handle(b' ')
+        self.assertEqual(below(), [(0, None), (1, 'queue'), (2, 'workflow'), (3, 'coordinator'), (2, 'workflow')])
+        menu.cursor = main
+        menu.handle(b'-')
+        self.assertEqual((below(), menu.cursor), ([(0, None)], main))
+        menu.query = batch
+        menu.apply_filters()
+        self.assertEqual([row['id'] for row in menu.rows], [ID, batch, *(w['id'] for w in menu.workflows for _ in range(2))])
+        for row in menu.rows[2:]:
             self.assertIn('[Batch 33333333]', row['name'])
-            self.assertEqual(row['depth'], 1)
-            self.assertIsNone(row['details']['parent_delivery'])
+            self.assertIsNone(row.get('details', row)['parent_delivery'])
 
     def test_workflow_tree_owner_search_archive_and_read_only_tail(self):
         menu = self.menu

@@ -110,8 +110,9 @@ def store_identity(store):
 
 
 STOPPED_REVISION = 'Revision requires the matching running workflow service'
-MISSING = ('Workflow service container missing. After verifying all remote writes and stopped workers, '
-           'for waiting or needs-recovery use cx workflows recover ID --reconciled --container-gone to cancel. For other active states use cx-workflow cancel ID inside CX')
+MISSING = ('Workflow service container missing. It cannot continue. After verifying all remote writes and stopped workers, '
+           'for waiting or needs-recovery use cx workflows recover ID --reconciled --container-gone to cancel. For other active states use cx-workflow cancel ID inside CX. '
+           'cx workflows remove ID ends it in every state, and asks before it deletes work')
 
 
 def missing_container(result, row):
@@ -671,7 +672,7 @@ def answer(registry, workflow, options):
     try:
         result = revise()
     except ValueError as error:
-        if str(error) == STOPPED_REVISION or str(error) == MISSING:
+        if str(error) == STOPPED_REVISION:
             raise ValueError('The container of this workflow is stopped, for example after a restart of the computer. Run '
                              f'cx workflows recover {workflow} --reconciled on your computer. CX then asks again') from None
         # Before CX 2.7.0, a brief without a plan was refused. Nothing has changed, and the planner replaces these words.
@@ -807,7 +808,8 @@ def cancel_removed(root, row):
         github['intent'] = None
         github['writes'] = [w for w in github.get('writes', []) if w not in confirmation['uncertainWrites']]
         state.update(status='cancelled', consumer=None, watcher=None, active=None, error=None,
-                     cancelRequested=True, requestedControl='cancel', updated=at, containerGone=confirmation)
+                     cancelRequested=True, requestedControl='cancel', updated=at, containerGone=confirmation,
+                     saves=(state.get('saves') or 0)+1)  # See save() in cx-workflow.
         state.pop('consumerIdentity', None)
         if state.get('preset'):
             report = state.setdefault('issueReport', {})
@@ -838,7 +840,7 @@ def heads(state):
     return workflow_heads(state)
 
 
-def stored_control(workflow, operation, container_id=None, *, registered=True):
+def stored_control(workflow, operation, container_id=None, *, registered=True, missing=False):
     store = os.environ.get('CX_WORKFLOW_HOST_STORE')
     if not store:
         raise ValueError('Workflow host mapping unavailable')
@@ -851,7 +853,7 @@ def stored_control(workflow, operation, container_id=None, *, registered=True):
     if operation in ('pause', 'cancel', 'resume'):
         if state.get('status') in ('completed', 'cancelled', 'failed'):
             raise ValueError(f"Workflow is already terminal ({state['status']})")
-        raise ValueError('Workflow service stopped; inspect worktree/events then recover --reconciled')
+        raise ValueError(MISSING if missing else 'Workflow service stopped; inspect worktree/events then recover --reconciled')
     if operation == 'cleanup':
         if state.get('status') not in ('completed', 'cancelled', 'failed'):
             raise ValueError('Cleanup requires a completed, cancelled or failed workflow')
@@ -872,7 +874,7 @@ def stored_control(workflow, operation, container_id=None, *, registered=True):
         status = display['status']
         if (registered and status in ('ready', 'running', 'waiting', 'initializing', 'paused')) or interrupted_session(display, {}):
             status = 'interrupted'
-        command = next_command(display, status, registered, root)
+        command = next_command(display, status, registered, root, state.get('status'), missing)
         if command:
             display.update(nextCommand=command, summary=recovery_summary(command))
         print(json.dumps(display, indent=2))
@@ -1124,7 +1126,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
     if operation in ('status', 'events', 'pause', 'cancel', 'resume', 'leftovers'):
         absent = inspected.returncode and re.search(r'No such (object|container):', inspected.stderr, re.I)
         if absent or (not inspected.returncode and inspected.stdout.strip() == row['instance']+' false'):
-            return stored_control(workflow, operation)
+            return stored_control(workflow, operation, missing=bool(absent))
     if inspected.returncode:
         raise ValueError('Workflow service unknown; preserve artifacts and inspect Docker before recovery')
     if operation == 'revise':
@@ -1268,7 +1270,7 @@ def execute_control(prefix, operation, workflow, reconciled, cleanup_only, aband
 
 
 def snapshots(store, all_projects, identity):
-    from cx_workflows import workflow_summary, output_lines, next_command, stopped_service, recovery_summary
+    from cx_workflows import workflow_summary, output_lines, next_command, missing_service, stopped_service, recovery_summary
 
     def directories(parent, pattern):
         try:
@@ -1304,6 +1306,8 @@ def snapshots(store, all_projects, identity):
                     row.update(resume=display['resume'])
                 if not row['running']:
                     command = next_command(display, row['state'], marker.exists(), root)
+                    if command and missing_service(marker, snapshot):
+                        command = next_command(display, row['state'], True, root, state['status'], True)
                     if command:
                         row.update(nextCommand=command, summary=recovery_summary(command))
                 rows.append(row)
@@ -1608,6 +1612,12 @@ def batch_snapshot(store, identity, isolated=None):
     snapshot['stopped'] = batch.get('stopped') is True
     chosen = [option[9:] for option in batch.get('shared') or [] if isinstance(option, str) and option.startswith('--limits=')]
     snapshot['tier'] = chosen[-1] if chosen and chosen[-1] in ('extended', 'marathon') else 'standard'
+    # An issue that has not started yet gets these at its start.
+    own = dict(re.fullmatch(r'#?(\d+)=(standard|extended|marathon)', option[13:]).groups() for option in batch.get('shared') or []
+               if isinstance(option, str) and re.fullmatch(r'--limits-for=#?\d+=(?:standard|extended|marathon)', option))
+    for row in rows:
+        if not row['workflowId']:
+            row['tier'] = own.get(str(row['issue']), snapshot['tier'])
     snapshot['rest'] = display_text(batch['rest'], 40) if isinstance(batch.get('rest'), str) else None
     snapshot['places'] = batch['places'] if type(batch.get('places')) is int else None
     snapshot.update(engine=display_text(batch.get('engine') or '', 16) or None, moving=batch.get('moving') is True, service=display_text(batch.get('service') or '', 80) or None)
@@ -1621,6 +1631,8 @@ def batch_snapshot(store, identity, isolated=None):
                                  left={display_text(name, 60): numbers[:50] for name, numbers in list((batch['board'].get('left') or {}).items())[:20]})
         if batch['board'].get('linkError'):
             snapshot['board']['linkError'] = display_text(batch['board']['linkError'], 240)
+        if batch['board'].get('missing'):
+            snapshot['board'].update(missing=display_text(batch['board']['missing'], 1000), has=display_text(batch['board'].get('has') or '', 1500))
         if isinstance(others, dict) and others:
             snapshot['board']['others'] = {display_text(name, 200): numbers[:50] for name, numbers in list(others.items())[:20]}
     if isinstance(batch.get('outage'), dict):

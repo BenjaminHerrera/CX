@@ -31,7 +31,9 @@ function name(root,row) {
 const oldMenuPath = /^\/tmp\/cx-menu-[a-zA-Z0-9]+\/codex\/((?:sessions|archived_sessions)\/.+)$/;
 const rolloutName = /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([0-9a-f-]{36})(?:_[0-9a-f-]{36})?\.jsonl(?:\.zst)?$/i;
 
-async function rolloutMatches(root, relative, id) {
+const rolloutMatches = async (root, relative, id) => !!await rolloutStart(root, relative, id);
+// The first record of exactly this conversation, or false. It also reads compressed files.
+async function rolloutStart(root, relative, id, limit = 65536) {
   const parts = relative.split('/');
   if (parts.some(part => !part || part === '.' || part === '..')) return false;
   if (parts.at(-1).match(rolloutName)?.[1].toLowerCase() !== id.toLowerCase()) return false;
@@ -52,12 +54,12 @@ async function rolloutMatches(root, relative, id) {
     for await (const chunk of decoded.setEncoding('utf8')) {
       const end = chunk.indexOf('\n');
       header += end < 0 ? chunk : chunk.slice(0,end);
-      if (header.length > 65536) return false;
+      if (header.length > limit) return false;
       if (end >= 0) break;
     }
     const record = JSON.parse(header);
     return record?.type === 'session_meta' && typeof record.payload?.id === 'string'
-      && record.payload.id.toLowerCase() === id.toLowerCase();
+      && record.payload.id.toLowerCase() === id.toLowerCase() && record.payload;
   } catch (error) {
     // Node reports invalid frames as ZSTD_error_* and incomplete input as
     // Z_BUF_ERROR. Skip unverifiable headers while surfacing unrelated errors.
@@ -69,6 +71,44 @@ async function rolloutMatches(root, relative, id) {
     source.destroy();
     decoded.destroy();
   }
+}
+
+// Where conversations without a terminal began, by their IDs. The Discord bot recognizes the workers of a workflow by that.
+// It reads plain files itself, and has nothing for compressed ones. Two files for one ID prove nothing.
+// Opening thousands of files takes seconds, so what was read stays valid as long as the size and time of a file are the same.
+export async function compressedStarts(root) {
+  const starts = {}, seen = new Set(), known = {}, cache = path.join(root, 'cx-compressed-starts.json');
+  let before = {};
+  try { if (fs.lstatSync(cache).isFile()) before = JSON.parse(fs.readFileSync(cache, 'utf8')) ?? {}; } catch {}
+  let changed = false;
+  for (const directory of ['sessions', 'archived_sessions']) {
+    if (!safe(path.join(root, directory))?.isDirectory()) continue;
+    for (const name of fs.readdirSync(path.join(root, directory), {recursive:true})) {
+      const id = name.endsWith('.zst') && path.basename(name).match(rolloutName)?.[1].toLowerCase();
+      if (!id || fs.existsSync(path.join(root, directory, name.slice(0,-4)))) continue;
+      if (seen.has(id)) { delete starts[id]; continue; }
+      seen.add(id);
+      const relative = path.join(directory, name), stat = fs.lstatSync(path.join(root, relative), {throwIfNoEntry:false});
+      if (!stat?.isFile()) continue;
+      const mark = stat.size + ' ' + stat.mtimeMs;
+      let entry = before[relative];
+      if (entry?.[0] !== mark || entry[1] !== null && typeof entry[1] !== 'string') {
+        let start;
+        try { start = await rolloutStart(root, relative, id, 4*1024*1024); } catch { continue; }  // Perhaps readable next time
+        entry = [mark, start && typeof start.cwd === 'string' && start.cwd.length <= 4096 && (start.source === 'exec' || start.source?.subagent) ? start.cwd : null];
+        changed = true;
+      }
+      known[relative] = entry;
+      if (entry[1] !== null) starts[id] = entry[1];
+    }
+  }
+  if (changed || Object.keys(before).length !== Object.keys(known).length) {
+    const temporary = path.join(root, '.cx-compressed-starts.' + randomUUID());
+    try { fs.writeFileSync(temporary, JSON.stringify(known), {flag:'wx', mode:0o600}); fs.renameSync(temporary, cache); }
+    catch {}  // Only the next listing takes longer.
+    finally { fs.rmSync(temporary, {force:true}); }
+  }
+  return starts;
 }
 
 export async function repairMenuPaths(root, home) {
@@ -341,7 +381,8 @@ async function main() {
       if(req.op==='list') {
         const absent=req.includeInternal===true&&req.checkAbsent
           ?await confirmedAbsent(req.checkAbsent,rows,codexRoot,claudeRoot,client):undefined;
-        console.log(JSON.stringify({rows,absent}));return;
+        const starts=req.compressedStarts===true&&codexRoot?await compressedStarts(codexRoot):undefined;
+        console.log(JSON.stringify({rows,absent,starts}));return;
       }
       const root=req.agent==='codex'?codexRoot:claudeRoot;
       if(req.op==='rename')await renameSession({...req,root,client,rows});

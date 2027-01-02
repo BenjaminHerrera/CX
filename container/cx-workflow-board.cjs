@@ -97,6 +97,23 @@ function allowed(column, columns) {
 }
 const eligible = (card, columns) => card.open && !card.archived && allowed(card.column, columns);
 
+// The owner names the columns that count. CX remembers the ID of each one, so that it finds a renamed one again.
+function chosen(board, columns, ids = {}) {
+  const names = [], known = {}, missing = [];
+  for (const column of columns) {
+    const option = board.options.find(row => row.id === ids[plain(column)]) || board.options.find(row => plain(row.name) === plain(column)), name = option?.name || column;
+    if (names.some(other => plain(other) === plain(name))) continue;
+    names.push(name);
+    if (option) known[plain(name)] = option.id;
+    else {
+      missing.push(name);
+      if (ids[plain(name)]) known[plain(name)] = ids[plain(name)];
+    }
+  }
+  const quoted = list => list.slice(0,20).map(name => '"' + String(name).slice(0,60) + '"').join(', ');
+  return {columns:names, ids:known, ...(missing.length && {missing:'The board has no column ' + quoted(missing), has:quoted(board.options.map(row => row.name))})};
+}
+
 // Open issues in the order of the board.
 function wanted(board, columns) {
   return [...board.cards].filter(([, card]) => eligible(card, columns)).map(([number]) => number);
@@ -151,4 +168,4 @@ async function movedByAutomation(execute, board, card, since) {
 }
 
 const stageDigest = stages => createHash('sha256').update(JSON.stringify([...stages])).digest('hex').slice(0,16);
-module.exports = {parseBoard, readBoard, eligible, wanted, overview, columnFor, moveCards, linkPull, movedByAutomation, stageDigest};
+module.exports = {parseBoard, readBoard, eligible, chosen, wanted, overview, columnFor, moveCards, linkPull, movedByAutomation, stageDigest};
