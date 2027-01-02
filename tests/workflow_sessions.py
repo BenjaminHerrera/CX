@@ -2492,6 +2492,38 @@ class RemovalTests(unittest.TestCase):
             state.write_text(json.dumps(dict(id=B, brief=dict(platform='codex'), status='interrupted')))
             self.assertIsNone(native_claim(self.home, 'codex', C, self.env))
 
+    def test_a_start_marker_without_its_workflow_ends_with_its_container(self):
+        from cx_workflows import start_end
+        claims = self.home/'history/codex/cx-workflow-owned'
+        claims.mkdir(mode=0o700, parents=True)
+        owner, name, longest = 'f'*8+'-1111-4111-8111-111111111111', 'cx-1-2', 14400+300
+        def marker(session, began=1000):
+            file = claims/(C+'.starting')
+            file.unlink(missing_ok=True)
+            file.write_text(json.dumps(dict(workflowId=owner, sessionContainer=session)))
+            file.chmod(0o600)
+            os.utime(file, (began, began))
+            return file
+        def end(file, result, now=10**6):
+            with patch('cx_workflows.subprocess.run', **(dict(side_effect=result) if isinstance(result, Exception) else dict(return_value=result))), \
+                    patch('cx_workflows.time.time', return_value=now):
+                return start_end(file, self.env)
+        result = lambda code, out='', err='': SimpleNamespace(returncode=code, stdout=out, stderr=err)
+        batch = name+'/'+'a'*32
+        for session, gone, kept in [(batch, result(1, err='Error: No such object: '+name), [result(0, 'true'), result(0, 'false'), result(1, err='Cannot connect to the Docker daemon'), OSError()]),
+                                    (None, result(0, 'tini -- cx-entrypoint --cx-workflow-service '+A+'\n'), [result(0, 'tini -- cx-entrypoint --cx-workflow-service '+owner), result(1), OSError()])]:
+            with self.subTest(session=session):
+                file = marker(session)
+                # Without proof, CX keeps refusing.
+                self.assertEqual([end(file, answer) for answer in kept], [None]*len(kept))
+                # Later conversations never belong to it. A later look does not move the end.
+                self.assertEqual(end(file, gone), 1000+longest)
+                self.assertEqual([end(marker(session), gone, 1500), end(file, gone, 10**7)], [1500, 1500])
+        self.assertIsNone(end(marker('odd'), result(1, err='Error: No such object: odd')))
+        # A folder of the workflow without a readable state is no proof that it is gone.
+        (self.store/'workflows'/owner).mkdir(parents=True)
+        self.assertIsNone(end(marker(batch), result(1, err='Error: No such object: '+name)))
+
     def test_killed_start_protects_only_possible_transcripts(self):
         from cx_workflows import native_claim
         root = self.workflow(starter=None, child=None)

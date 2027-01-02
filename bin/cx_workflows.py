@@ -507,6 +507,40 @@ def start_seconds(state):
     return max(own if type(own) is int and 0 < own <= most else usual, *(value for value in (review, longest) if type(value) is int and value <= most), 900)+300
 
 
+def first_gone(marker, instance):
+    """Docker has no time for a container that is gone. Remember the first confirmed absence on
+    this one-use marker, so that later checks cannot move the cutoff."""
+    key = 'user.cx.gone.'+instance
+    try:
+        os.setxattr(marker, key, str(int(time.time())).encode(), os.XATTR_CREATE, follow_symlinks=False)
+    except OSError:
+        pass
+    return int(os.getxattr(marker, key, follow_symlinks=False))
+
+
+def absent(result, name):
+    return result.returncode == 1 and bool(re.fullmatch(
+        r'(?:Error(?: response from daemon)?: )?No such (?:object|container): '+name, result.stderr.strip(), re.I))
+
+
+def orphan_end(marker, start):
+    """When a start ended whose workflow has no files any more, or None without proof that its container is gone."""
+    wid, session = start['workflowId'], start.get('sessionContainer') or ''
+    if session:
+        if not re.fullmatch(r'cx-\d+-\d+/[a-f0-9]{32}', session):
+            return None
+        name, instance = session.split('/')
+        gone = absent(subprocess.run(['docker', 'inspect', '--format', '{{.State.Running}}', name], capture_output=True, text=True, timeout=3), name)
+    else:  # Only the files said which container it had. Its command names the workflow as well.
+        instance = wid
+        result = subprocess.run(['docker', 'ps', '--all', '--no-trunc', '--filter', 'label=io.cx.workflow.instance', '--format', '{{.Command}}'],
+                                capture_output=True, text=True, timeout=3)
+        gone = result.returncode == 0 and wid not in result.stdout
+    stop, began = first_gone(marker, instance) if gone else 0, marker.lstat().st_mtime_ns // 1_000_000_000
+    longest = max(limits[name] for limits in tiers().values() for name in ('actionSeconds', 'reviewSeconds'))+300
+    return min(stop, began+longest) if stop > 0 and stop >= began else None
+
+
 def start_end(marker, environment):
     """Return zero for terminal workflows, a stop second, or None without proof."""
     try:
@@ -522,6 +556,8 @@ def start_end(marker, environment):
             root = store/'workflows'/wid
             state_file = root/'state.json'
             if not state_file.exists():
+                if root.exists():
+                    return None
                 continue
             context = hashlib.sha256(os.fsencode(data)+b'\0'+os.fsencode(store)).hexdigest()
             if (not registry_for(data, context) or state_file.resolve() != state_file.absolute()
@@ -563,17 +599,8 @@ def start_end(marker, environment):
                 label, running, finished = result.stdout.split()
                 if label == instance and running == 'false' and finished.endswith('Z'):
                     stop = int(datetime.datetime.fromisoformat(finished).timestamp())
-            elif result.returncode == 1 and re.fullmatch(
-                    r'(?:Error(?: response from daemon)?: )?No such (?:object|container): '+name,
-                    result.stderr.strip(), re.I):
-                # Docker lost FinishedAt. Remember the first confirmed absence on
-                # this one-use marker, so later checks cannot move the cutoff.
-                key = 'user.cx.gone.'+instance
-                try:
-                    os.setxattr(marker, key, str(int(time.time())).encode(), os.XATTR_CREATE, follow_symlinks=False)
-                except OSError:
-                    pass
-                stop = int(os.getxattr(marker, key, follow_symlinks=False))
+            elif absent(result, name):
+                stop = first_gone(marker, instance)
             began = marker.lstat().st_mtime_ns // 1_000_000_000
             if stop > 0 and stop >= began:
                 # The first look can be days late, and a refused recovery starts
@@ -581,6 +608,7 @@ def start_end(marker, environment):
                 # later conversations never belong to it.
                 return min(stop, began+start_seconds(state))
             return None
+        return orphan_end(marker, start)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError, subprocess.SubprocessError):
         pass
     return None
