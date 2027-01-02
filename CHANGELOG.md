@@ -37,6 +37,7 @@ A bug fix release. It solves all open issues, and everything that was still open
 - **CX waits for checks that start only when a draft is marked ready.** It could merge before it saw them. If a required check never starts by
   itself, CX asks you and says what to do on GitHub. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
 - **If a required check fails after the merge, no assistant closes the issue** before you have answered. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+- `cx workflows resume` finishes a merged workflow without the issue preset if only its checks have changed and all have passed. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
 - **A workflow that is switched off in the Actions tab holds nothing up.** ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
 - CX learns the names of your jobs again if a workflow that they call has changed. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
 
@@ -44,7 +45,8 @@ A bug fix release. It solves all open issues, and everything that was still open
 
 - **A message no longer waits because of spaces** that are left in the input of an open Claude Code terminal. On a slow terminal, it waits
   until your typed text is on the screen. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
-- **A short issue gets its *Finished* message,** also if it ends within a minute. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+- **A short issue gets its *Finished* message,** also if it ends within a minute. After a longer break of
+  the bot, many at once only get their cards. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
 - **Discord shows the background tasks** of an open Claude Code session that it only follows. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
 - `/model` opens fewer menus in an open Claude Code terminal, so it leaves fewer lines there. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
 - A conversation that you start while a workflow starts a worker opens right away if its file shows that it began in another folder. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))

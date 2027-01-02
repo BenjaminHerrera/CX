@@ -67,6 +67,7 @@ DISCORD_EPOCH = 1420070400000
 IMAGES = {'image/png', 'image/jpeg', 'image/gif', 'image/webp'}
 AGENTS = dict(codex='Codex', claude='Claude')
 ENDED = 'completed', 'cancelled', 'failed'  # States of a workflow
+MANY = 5  # More issues than this that nobody has seen at work are not announced one by one.
 
 
 def sent_at(snowflake):
@@ -4855,7 +4856,7 @@ class Bot:
                     now[path] = max(began, looks.get(path, 0))  # A clock that was set back must not make old ones new.
         self.workflows = items
         looked_after, saved = await asyncio.to_thread(self.supervised), await asyncio.to_thread(self.saved_answers)
-        cards = self.store.state['workflows']
+        cards, unseen = self.store.state['workflows'], []
         for item in items:
             # A short issue can start and end between two looks, so no look has seen it at work. Every other one without a card is
             # old: from before the first look or from another store. Its last change can be new, for example after a cleanup or a
@@ -4863,6 +4864,10 @@ class Bot:
             if (item['id'] not in cards and item.get('state') in ('completed', 'failed') and recent(item.get('updated')) and item['path'] in looks
                     and isinstance(item.get('elapsedSeconds'), int) and moment(item['updated']) - item['elapsedSeconds'] >= looks[item['path']]):
                 cards[item['id']] = dict(channel=None, message=None)
+                unseen.append(cards[item['id']])
+        if len(unseen) > MANY:  # The bot was off for long. The cards say enough.
+            for card in unseen:
+                card['quiet'] = True
         self.store.state['looks'] = now
         self.store.save()  # Decided once, before the first message.
         for item in items:
@@ -4989,7 +4994,7 @@ class Bot:
         if card.get('asked') and card.get('told') != news:
             await self.close_question(card)
         # In a queue, most of this is over within minutes. Only its supervisor knows when the owner is needed.
-        if (finished or stuck and not item.get('supervised')) and card.get('told') != news:
+        if (finished and not card.get('quiet') or stuck and not item.get('supervised')) and card.get('told') != news:
             # Tell it where the work was asked for. The card itself never notifies.
             asker = self.asked_in(item.get('asker'))  # A queue reports there and here.
             origin = card.get('origin') if card.get('origin') in self.store.state['channels'] else asker or card['channel']

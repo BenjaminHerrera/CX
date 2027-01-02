@@ -448,7 +448,7 @@ function draftWorkflows(workflows, branch) {
       if (!ready && !skips) return [];
       const names = entries.map(([id,job])=>job.name ?? id);
       if (!names.every(name=>typeof name === 'string' && name.trim())) return [];
-      return [{file,skips,ready,late:ready && !types.includes('synchronize'),names,
+      return [{file,skips,ready,late:ready && !types.includes('synchronize'),reopens:!types.length || types.includes('reopened'),names,
         starts:entries.flatMap(([,job],i)=>nameStarts(names[i],job) || [])}];
     } catch { return []; }
   });

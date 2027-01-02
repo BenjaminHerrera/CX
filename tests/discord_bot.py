@@ -7511,6 +7511,21 @@ else:
         await self.look(bot, items)
         self.assertEqual(self.about(bot, 6), [])
 
+    async def test_many_issues_that_ended_while_the_bot_was_off_make_no_noise(self):
+        bot = await self.begin()
+        await self.look(bot, [])
+        await self.look(bot, items := [self.ended(number) for number in range(1, 6)])
+        self.assertEqual([len(self.about(bot, number)) for number in range(1, 6)], [1]*5)
+        await self.end(bot)
+        items += [self.ended(number) for number in range(11, 17)]
+        bot = await self.begin()
+        for _ in range(2):
+            await self.look(bot, items)
+            self.assertEqual([len(self.about(bot, number)) for number in range(11, 17)], [0]*6)
+            self.assertEqual(len([m for m in self.discord.messages[bot.store.state['board']] if m.get('embeds')]), 11)
+        await self.look(bot, [*items, self.ended(21)])
+        self.assertEqual(len(self.about(bot, 21)), 1)
+
     async def test_an_incomplete_list_never_brings_back_old_workflows(self):
         """The list is empty without an error if the store is not mounted, and another store can answer for the same folder."""
         items = [self.ended(number, started=86400, lasted=600) for number in range(1, 13)]

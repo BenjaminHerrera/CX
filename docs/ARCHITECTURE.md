@@ -386,7 +386,8 @@ socket, posts each notice once and returns the ID of the message as the receipt.
 card for a workflow that it sees at work or that needs the owner. For each project it also
 saves the time of its last successful look. A workflow that has started after that time and
 is completed or failed gets its card and one message, although no look has seen it at work,
-for example because the bot was off. This ends three days after the last change of the
+for example because the bot was off. If these are more than five at once, they only get
+their cards, without messages. This ends three days after the last change of the
 workflow. Everything else that has ended without a card is old and stays silent: also if
 another store answers for the folder, and after a cleanup or a deletion, which change the
 time of the last change but not of the start. The bot saves each card before the next one.

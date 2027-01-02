@@ -2762,6 +2762,7 @@ async function reviewCompletion(state, backend, signal, turn = ask, executeGit =
     save(state);
     return;
   }
+  await backend.reconcile(state);  // Checks can have ended since the merge, and the owner can have started them again.
   const g = state.github, head = git(state.worktree,['rev-parse','HEAD']), p = state.preset, file = path.join(location(state.id),'issue.json');
   const delivered = state.pending.splice(0);
   state.active = {id:randomUUID(), phase:'review', head, eventKeys:delivered.map(row => row.key), events:delivered};
@@ -2773,7 +2774,9 @@ async function reviewCompletion(state, backend, signal, turn = ask, executeGit =
     earlierReview:state.decisions, checks:checkSummary(state.checks || []), ci:g.snapshot?.checks, issue, brief:state.brief, ledger:findingsFor(p), diff:'git diff ' + base + ' ' + head},signal);
   if (decision.head !== head || git(state.worktree,['rev-parse','HEAD']) !== head) throw Error('Head changed during review');
   state.decisions = redact(decision.summary);
-  // If a required check has failed on the merged commit, no assistant closes the issue before the owner has answered.
+  // If a required check has failed on the merged commit, no assistant closes the issue before the owner has answered. It can have
+  // failed during this review.
+  if (decision.action === 'approve') await backend.reconcile(state);
   const failed = failedChecks(g.snapshot?.checks), told = g.completion?.failedAt < state.revision;
   if (decision.action === 'approve' && decision.completeIssue === true && (!failed.length || told)) await backend.confirmCompletion(state,decision);
   else {

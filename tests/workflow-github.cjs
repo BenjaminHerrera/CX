@@ -1221,9 +1221,9 @@ await test('CX knows which workflows GitHub skips on a draft or starts when it i
  const rows=text=>draftWorkflows([[ciFile,text]],'main').map(({file,...row})=>row);
  const pick='    if: github.event.pull_request.draft == false\n';
  assert.deepEqual(rows('on: pull_request\njobs:\n  ci:\n'+pick+'  test:\n    name: Test ${{ matrix.node }}\n    needs: ci\n    strategy:\n      matrix: {node: [22]}\n  call:\n    needs: [test]\n    uses: ./.github/workflows/x.yml'),
-  [{skips:true,ready:false,late:false,names:['ci','Test ${{ matrix.node }}','call'],starts:['Test ','call (','call / ']}]);
- assert.deepEqual(rows('on:\n  pull_request:\n    types: [opened, synchronize, ready_for_review]\njobs:\n  ci: {}'),[{skips:false,ready:true,late:false,names:['ci'],starts:[]}]);
- assert.deepEqual(rows('on:\n  pull_request:\n    types: ready_for_review\njobs:\n  ci: {}'),[{skips:false,ready:true,late:true,names:['ci'],starts:[]}]);
+  [{skips:true,ready:false,late:false,reopens:true,names:['ci','Test ${{ matrix.node }}','call'],starts:['Test ','call (','call / ']}]);
+ assert.deepEqual(rows('on:\n  pull_request:\n    types: [opened, synchronize, ready_for_review]\njobs:\n  ci: {}'),[{skips:false,ready:true,late:false,reopens:false,names:['ci'],starts:[]}]);
+ assert.deepEqual(rows('on:\n  pull_request:\n    types: ready_for_review\njobs:\n  ci: {}'),[{skips:false,ready:true,late:true,reopens:false,names:['ci'],starts:[]}]);
  // One job without a condition is enough. What starts for other events or branches, or cannot be read, excuses nothing.
  for(const text of ['on: pull_request\njobs:\n  ci:\n'+pick+'  always: {}','on: push\njobs:\n  ci:\n'+pick,'on: {pull_request: {branches: [other]}}\njobs:\n  ci:\n'+pick,
   'on: pull_request\njobs:\n  ci:\n'+pick+'    name: ~','on: pull_request\njobs: {}','jobs:\n  ci:\n'+pick]) assert.deepEqual(rows(text),[],text);
@@ -1324,9 +1324,16 @@ await test('a required check that never starts by itself leads to a question',as
  again.world.runs.push(workflowRun(70,ciFile,{ci:'success'}));await again.backend.reconcile(again.state);again.consume();
  assert(await again.approve());assert(again.world.merged);
  // Its workflow does not listen when the draft is marked ready.
- const quiet=await make('opened, synchronize',condition,[workflowRun(50,ciFile,{ci:'skipped'})]);
- time+=599000;assert.equal(await quiet.look(),null);time+=1000;
- assert.match(await quiet.look(),/nothing has started it since\. Close the pull request on GitHub and open it again\. .*ready_for_review/);
+ for(const [types,words] of [['opened, synchronize, reopened',/nothing has started it since\. Close the pull request on GitHub and open it again\. .*ready_for_review/],
+   ['opened, synchronize',/nothing has started it since\. It does not start either when a pull request is opened again\. Add ready_for_review and reopened to the types of \.github\/workflows\/ci\.yml in the default branch/]]){
+  const quiet=await make(types,condition,[workflowRun(50,ciFile,{ci:'skipped'})]);
+  time+=599000;assert.equal(await quiet.look(),null);time+=1000;
+  assert.match(await quiet.look(),words);
+  // The owner has done that. GitHub can need a while, and is not blamed at once.
+  quiet.state.status='ready';time+=3600000;assert.equal(await quiet.look(),null);time+=300000;assert.equal(await quiet.look(),null);
+  quiet.world.runs.push(workflowRun(60,ciFile,{ci:'success'}));await quiet.backend.reconcile(quiet.state);quiet.consume();
+  assert(await quiet.approve());assert(quiet.world.merged);
+ }
  // It started once, and there is a new commit.
  for(const types of ['ready_for_review','opened, reopened, ready_for_review']){
   const f=await make(types);
@@ -1531,13 +1538,15 @@ await test('only the owner closes an issue whose required check failed on the me
  try{
   const start=f.read(),check={context:'ci',appId:15368},row={id:101,name:'ci',appId:15368,status:'completed'},confirmed=[];
   start.preset={posted:true,rounds:1,ledger:[],plan:{sources:{}}};start.coordinator=uuid;
-  const backend={closedAlready:async()=>false,confirmCompletion:async state=>{confirmed.push(state.revision);state.status='completed';}};
+  // `later` is what GitHub says from the second look on.
+  let later=null,looks=0;
+  const backend={closedAlready:async()=>false,async reconcile(state){if(++looks>1&&later)Object.assign(state.github.snapshot.checks,later);},confirmCompletion:async state=>{confirmed.push(state.revision);state.status='completed';}};
   const look=async(observation,{action='approve',state=structuredClone(start),checks={}}={})=>{
    const {head}=f.config;
    Object.assign(state,{status:'ready',active:null,pending:[]});
    state.github={repository:'owner/repo',pr:7,issue:25,writes:[],merge:{head,commit:c,pr:7},...state.github,
     snapshot:{head,checks:{required:[check],missing:[check],observations:[{...row,...observation}],statuses:[],actions:[],...checks}}};
-   confirmed.length=0;
+   confirmed.length=looks=0;
    await f.runtime.reviewCompletion(state,backend,undefined,async()=>({head,action,completeIssue:action==='approve',summary:'Every requirement has evidence',feedback:''}));
    return state;
   };
@@ -1555,6 +1564,11 @@ await test('only the owner closes an issue whose required check failed on the me
    [{conclusion:'success'},{missing:[],actions:[{id:60,status:'completed',conclusion:'failure'}]}]]){
    await look(observation,{checks});assert.equal(confirmed.length,1,JSON.stringify([observation,checks]));
   }
+  // It still runs when the review begins, and fails before the review ends.
+  later={missing:[check],observations:[{...row,conclusion:'failure'}]};
+  state=await look({status:'in_progress',conclusion:null});
+  assert.deepEqual([state.status,state.question.onlyOwner,confirmed,looks],['blocked',true,[],2]);
+  later=null;
   state=await look({conclusion:'failure'},{action:'blocked'});assert.match(state.error,/Required checks have failed/);assert.equal(state.question.onlyOwner,true);
  }finally{await f.cleanup();}
 });

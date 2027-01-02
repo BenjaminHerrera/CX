@@ -610,7 +610,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       // A name that begins with an expression can be any name. That is enough to mark a draft ready, but not for a question.
       const row=drafts.find(({file,late,names,starts})=>(draftRuns.find(run=>run.file===file)?.skipped??late)&&
         (names.includes(check.context)||starts.some(start=>(start||draft)&&check.context.startsWith(start))));
-      return row&&{context:check.context,file:row.file,run:draftRuns.find(run=>run.file===row.file)?.id||0};
+      return row&&{context:check.context,file:row.file,reopens:row.reopens!==false,run:draftRuns.find(run=>run.file===row.file)?.id||0};
     };
     const origins=missing.length&&passed?missing.map(origin):[],asleep=origins.length&&origins.every(Boolean)?origins:null;
     const afterDraft=draft&&asleep?asleep.map(row=>row.context):null;
@@ -1044,7 +1044,10 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
   }
   // Some checks never start by themselves. CX would wait for them for ever, so the owner hears what to do on GitHub.
   function askForCheck(state) {
-    const g=state.github,{draft,head,checks}=g.snapshot||{},{ready}=g;
+    const g=state.github,{draft,head,checks}=g.snapshot||{};
+    // The owner has answered. GitHub can need a while to start the check, so the time counts from now on.
+    if(g.ready?.asked) g.ready={head,at:new Date(now()).toISOString(),seen:g.ready.seen};
+    const {ready}=g;
     if(!checks?.asleep || state.pending.length || g.intent || g.merge || (draft?state.brief.actions.includes('merge'):!ready)) return false;
     const over=!draft && now()-Date.parse(ready.at)>=ASK_AFTER;
     const kinds=checks.asleep.map(({run})=>draft?'draft':run>ready.seen?'again':run?over&&'skipped':(over||ready.head!==head)&&'late');
@@ -1052,11 +1055,13 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const rows=checks.asleep.filter((row,i)=>kinds[i]===kinds[0]),list=key=>[...new Set(rows.map(row=>row[key]))].join(', '),files=list('file'),pr='pull request #'+g.pr;
     state.accepted=g.review=null;
     delete g.mergeRequest;
+    if(['skipped','late'].includes(kinds[0])) g.ready={...ready,seen:checks.lastRun||0,asked:true};
     state.status='blocked';state.next='review';
     state.error='GitHub does not run the required check '+list('context')+'. '+{  // The queue knows these words.
       draft:'It does not start while '+pr+' is a draft, and CX does not mark it ready, because this issue stops before the merge. Mark it ready on GitHub and then answer here, or cancel this issue if the draft is enough.',
       again:'It was skipped again, although '+pr+' is no draft any more. A condition (if:) in '+files+' keeps it from running. Change the condition, or do not require this check on GitHub, or merge the pull request yourself. Then answer here.',
-      skipped:'It was skipped while '+pr+' was a draft, and nothing has started it since. Close the pull request on GitHub and open it again. Then answer here. With ready_for_review in the types of '+files+', GitHub starts it by itself.',
+      skipped:'It was skipped while '+pr+' was a draft, and nothing has started it since. '+(rows.every(row=>row.reopens)?'Close the pull request on GitHub and open it again. Then answer here. With ready_for_review in the types of '+files+', GitHub starts it by itself.':
+        'It does not start either when a pull request is opened again. Add ready_for_review and reopened to the types of '+files+' in the default branch. Then close the pull request on GitHub, open it again, and answer here.'),
       late:'In '+files+', it starts only when a draft is marked ready, and not for a new commit. Convert '+pr+' to a draft on GitHub and mark it ready again. Then answer here. With synchronize in the types of this file, GitHub starts it by itself.'
     }[kinds[0]];
     save(state);return true;
