@@ -538,7 +538,8 @@ working directory within 50 lines, with a 4 MiB limit per file. For Codex,
 the session UUID precedes any optional rollout UUID suffix. The history helper
 reads the header of compressed rollouts with the same limit and reports where
 conversations without a terminal began. A conversation with two such files has
-no evidence. The directory counts
+no evidence. The helper remembers what it has read in `cx-compressed-starts.json` in the
+Codex history, by name, size and time of each file. The directory counts
 only for a conversation that started without a terminal, as workers do
 (`codex exec` with its agents, or `claude --print`), and only while the
 workflow runs or after its records are gone. A finished workflow has recorded

@@ -75,8 +75,12 @@ async function rolloutStart(root, relative, id, limit = 65536) {
 
 // Where conversations without a terminal began, by their IDs. The Discord bot recognizes the workers of a workflow by that.
 // It reads plain files itself, and has nothing for compressed ones. Two files for one ID prove nothing.
+// Opening thousands of files takes seconds, so what was read stays valid as long as the size and time of a file are the same.
 export async function compressedStarts(root) {
-  const starts = {}, seen = new Set();
+  const starts = {}, seen = new Set(), known = {}, cache = path.join(root, 'cx-compressed-starts.json');
+  let before = {};
+  try { if (fs.lstatSync(cache).isFile()) before = JSON.parse(fs.readFileSync(cache, 'utf8')) ?? {}; } catch {}
+  let changed = false;
   for (const directory of ['sessions', 'archived_sessions']) {
     if (!safe(path.join(root, directory))?.isDirectory()) continue;
     for (const name of fs.readdirSync(path.join(root, directory), {recursive:true})) {
@@ -84,9 +88,25 @@ export async function compressedStarts(root) {
       if (!id || fs.existsSync(path.join(root, directory, name.slice(0,-4)))) continue;
       if (seen.has(id)) { delete starts[id]; continue; }
       seen.add(id);
-      const start = await rolloutStart(root, path.join(directory, name), id, 4*1024*1024).catch(() => false);
-      if (start && typeof start.cwd === 'string' && start.cwd.length <= 4096 && (start.source === 'exec' || start.source?.subagent)) starts[id] = start.cwd;
+      const relative = path.join(directory, name), stat = fs.lstatSync(path.join(root, relative), {throwIfNoEntry:false});
+      if (!stat?.isFile()) continue;
+      const mark = stat.size + ' ' + stat.mtimeMs;
+      let entry = before[relative];
+      if (entry?.[0] !== mark || entry[1] !== null && typeof entry[1] !== 'string') {
+        let start;
+        try { start = await rolloutStart(root, relative, id, 4*1024*1024); } catch { continue; }  // Perhaps readable next time
+        entry = [mark, start && typeof start.cwd === 'string' && start.cwd.length <= 4096 && (start.source === 'exec' || start.source?.subagent) ? start.cwd : null];
+        changed = true;
+      }
+      known[relative] = entry;
+      if (entry[1] !== null) starts[id] = entry[1];
     }
+  }
+  if (changed || Object.keys(before).length !== Object.keys(known).length) {
+    const temporary = path.join(root, '.cx-compressed-starts.' + randomUUID());
+    try { fs.writeFileSync(temporary, JSON.stringify(known), {flag:'wx', mode:0o600}); fs.renameSync(temporary, cache); }
+    catch {}  // Only the next listing takes longer.
+    finally { fs.rmSync(temporary, {force:true}); }
   }
   return starts;
 }
