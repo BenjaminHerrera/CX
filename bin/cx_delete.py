@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timezone
 
 from cx_conversation import ConversationFile, launches, redact
-from cx_workflows import UUID, projected_sessions, unrelated_start
+from cx_workflows import UUID, projected_sessions, queue_session, unrelated_start
 
 CX = Path(__file__).with_name('cx')
 ENDED = ('completed', 'failed', 'cancelled')
@@ -744,11 +744,14 @@ def discover(home, environment, target=None):
             if state is None and display is None:
                 raise ValueError(wid+' has no readable workflow state')
             source = state if state is not None else display
+            # Sessions shows an older queue below the conversation that handed it over. The selection has to be the same.
+            queue = None if source.get('startingSession') else queue_session(home, str(source.get('batchId')))
             if (wid != target and not source.get('startingSession') and not source.get('sessions')
-                    and not (display or {}).get('startingSession')):
+                    and not (display or {}).get('startingSession') and not queue):
                 continue
             agent = state['brief']['platform'] if state else display['platform']
             starter = source.get('startingSession')
+            below = starter or (queue[1] if queue and queue[0] == agent else None)
             require(source['id'] == wid and agent in ('codex', 'claude'), 'Invalid workflow identity')
             if starter is not None:
                 identity(starter)
@@ -772,7 +775,7 @@ def discover(home, environment, target=None):
                 shown = {(agent, r['id']) for r in projected_sessions(display['sessions'], agent) if r.get('id')}
                 require(shown <= participants, 'Inconsistent workflow participants')
             workflows[wid] = dict(id=wid, context=context, registry=registry, store=store, state=state,
-                                  agent=agent, starter=starter, participants=participants, display=display)
+                                  agent=agent, starter=starter, below=below, participants=participants, display=display)
     return workflows
 
 
@@ -1074,6 +1077,33 @@ def release(history, item):
             gate.unlink()
 
 
+def release_queue(home, identity, patience=30):
+    """Tell the supervisor that a queue was deleted. Otherwise, it would report again and again that it cannot find it."""
+    file = home/'supervisor'/(identity+'.json')
+    if not exists(file):
+        return True
+    from cx_supervisor import Problem, Store
+    try:
+        store, deadline = Store(home), time.monotonic()+patience
+        with open(os.open(store.root/(identity+'.lock'), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'r+') as gate:
+            while True:  # The supervisor holds it during a look.
+                try:
+                    fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        return False
+                    time.sleep(.2)
+            queue = store.read(file.name)
+            if queue.get('active'):
+                queue.update(active=False, places=None)
+                store.event(queue, 'stopped', by='deletion')
+                store.write(file.name, queue)
+    except (OSError, ValueError, AttributeError, Problem):
+        return False  # The work is ended already. A damaged record of the supervisor must not stop the deletion halfway.
+    return True
+
+
 def mark_deleting(item):
     # Preserve a retry row even for a workflow whose projection was missing.
     wid = item['id']
@@ -1200,7 +1230,7 @@ def plan_deletion(home, environment, request, stack, helper):
             require(len(matches) == 1, 'Specify --agent codex or --agent claude.')
             agent = matches[0]
             main = {(agent, sid)}
-            require(all((w['agent'], w['starter']) not in main for w in workflows.values()),
+            require(all((w['agent'], w['below']) not in main for w in workflows.values()),
                     'Remove the remaining workflow separately first.')
             selected = {}
             retry = True
@@ -1210,7 +1240,7 @@ def plan_deletion(home, environment, request, stack, helper):
                     and sid in result['ids'], 'History identity mismatch')
             agent = result['agent']
             main = {(agent, identity(i)) for i in result['ids']}
-            selected = {i: w for i, w in sorted(workflows.items()) if (w['agent'], w['starter']) in main}
+            selected = {i: w for i, w in sorted(workflows.items()) if (w['agent'], w['below']) in main}
     plan['workflows'] = list(selected)
     plan['main'] = [list(key) for key in sorted(main)]
     plan['labels'] = {i: label(w) for i, w in selected.items()}
@@ -1291,7 +1321,7 @@ def plan_deletion(home, environment, request, stack, helper):
     for item in selected.values():
         require(not owned.intersection(item['owned']), 'Overlapping workflow participants')
         owned.update(item['owned'])
-    require(not owned.intersection(main) and all((w['agent'], w['starter']) not in owned for w in workflows.values()),
+    require(not owned.intersection(main) and all((w['agent'], w['below']) not in owned for w in workflows.values()),
             'Starting conversation overlaps workflow participants')
     plan['conversations'] = [list(key) for key in sorted(conversations)]
     # An idle Discord driver can keep its own lock during the preview only.
@@ -1377,6 +1407,8 @@ def plan_deletion(home, environment, request, stack, helper):
         for item in selected.values():
             if item['state']:
                 mark_deleting(item)
+        left = [f'CX still looks after the deleted queue {batch.name[:8]}. Run: cx workflows supervise {batch.name[:8]} --stop'
+                for batch in sorted(whole) if not release_queue(home, batch.name)]
         for item in owners.values():
             if item['id'] not in selected or any(file.suffix == '.starting' for file, _ in item['claims']):
                 release(home/'history'/item['agent'], item)
@@ -1432,7 +1464,7 @@ def plan_deletion(home, environment, request, stack, helper):
             if deferred:
                 pending = home/'history/claude/cx-pending-delete'
                 deferred = any(exists(pending/(child+'.json')) for _, child in conversations)
-        return dict(deferred=deferred, warnings=plan['warnings'])
+        return dict(deferred=deferred, warnings=plan['warnings'] + left, left=left)
 
     return plan, execute
 
@@ -1521,7 +1553,7 @@ def main():
         if ui:
             print(json.dumps(answer))
         else:
-            print('Removed from CX.' + (' Claude disk cleanup is queued until all Claude assistants exit.' if answer['deferred'] else ''))
+            print('Removed from CX.' + (' Claude disk cleanup is queued until all Claude assistants exit.' if answer['deferred'] else ''), *answer['left'], sep='\n')
     except (ValueError, TypeError, KeyError, AttributeError, OSError, subprocess.SubprocessError, EOFError, RecursionError) as error:
         if isinstance(error, subprocess.TimeoutExpired):
             error = 'Docker or Git did not respond. Check the service and repository before retrying. Outcome unknown.'

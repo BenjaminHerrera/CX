@@ -1106,7 +1106,8 @@ run_container() {
                 die "The repository has to be inside the project or a folder from --add-dir: $issue_repository"
         fi
         CODEX_ARGS=("$issue_command" "${issue_args[@]}")
-        if [[ "$issue_command" == issue && "${CX_DISCORD_STARTER:-}" =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]]; then
+        # The conversation that asked for the work. Sessions shows the workflows below it.
+        if [[ ( "$issue_command" == issue || "$issue_command" == issues && "${issue_args[0]}" != --resume ) && "${CX_DISCORD_STARTER:-}" =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]]; then
             local session_variable=CODEX_THREAD_ID
             [[ "$AGENT" != claude ]] || session_variable=CLAUDE_CODE_SESSION_ID
             github_mount+=(--env "$session_variable=$CX_DISCORD_STARTER")

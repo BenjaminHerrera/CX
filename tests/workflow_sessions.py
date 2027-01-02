@@ -347,6 +347,74 @@ os.read(0, 1)
         self.assertEqual([row['id'] for row in expanded], [B, A])
         self.assertTrue(expanded[1]['workflow_owned'])
 
+    def test_a_queue_stands_below_the_conversation_that_handed_it_over(self):
+        other, batch = '55555555-5555-4555-8555-555555555555', '66666666-6666-4666-8666-666666666666'
+        native = [dict(agent='codex', id=A, name='Main', updated=1), dict(agent='codex', id=other, name='Other', updated=1)]
+        def issue(number, status='ready', **more):
+            wid = f'{number:08}-2222-4222-8222-222222222222'
+            return dict(dict(id=wid, platform='codex', context='c', title=f'issue-{number}', status=status, batchId=batch, startingSession=A, updated=number, authorizedAt=number,
+                             sessions=[dict(agent='codex', id=f'{number:08}-3333-4333-8333-333333333333', role='coordinator')]), **more)
+        def rows(projections, *expanded, **options):
+            return grouped(native, projections, set(expanded), lambda row: True, lambda row: row['name'], **options)
+        shown = lambda found: [(row.get('depth', 0), row.get('kind'), row['name']) for row in found]
+        main, queue = ('codex', A), ('queue', 'c', batch)
+        # One issue alone stands below the conversation without a row for its queue.
+        one = rows([issue(38)])
+        self.assertEqual(shown(one), [(0, None, 'Main'), (0, None, 'Other')])
+        self.assertEqual((one[0]['tree'], one[0]['workflow_status'], one[0]['started']), (main, 'ready', 38))
+        self.assertEqual(shown(rows([issue(38)], main)), [(0, None, 'Main'), (1, None, '[Batch 66666666] issue-38'), (0, None, 'Other')])
+        # Before its coordinator starts, the issue is there as well.
+        self.assertEqual(shown(rows([issue(38, sessions=[])], main))[1], (1, 'workflow', '[Batch 66666666] issue-38'))
+        # Several issues keep their one row. Each level opens on its own.
+        several = [issue(38, unread=True), issue(37, 'completed'), issue(39, sessions=[])]
+        closed = rows(several)
+        self.assertEqual(shown(closed), [(0, None, 'Main'), (0, None, 'Other')])
+        self.assertEqual((closed[0]['workflow_status'], closed[0]['phase'], closed[0]['started'], closed[0]['unread']), ('open', '', 37, True))
+        self.assertNotIn('unread', closed[1])
+        name = 'Queue 66666666 · 2 waiting · 1 ended'
+        self.assertEqual(shown(rows(several, main)), [(0, None, 'Main'), (1, 'queue', name), (0, None, 'Other')])
+        opened = rows(several, main, queue, several[0]['id'])
+        self.assertEqual([(depth, kind) for depth, kind, _ in shown(opened)], [(0, None), (1, 'queue'), (2, 'workflow'), (2, 'workflow'), (3, None), (2, 'workflow'), (0, None)])
+        self.assertEqual(rows([issue(37, 'completed'), issue(38, 'cancelled')])[0]['workflow_status'], 'ended')
+        # A single workflow of the same conversation stands beside the queue.
+        self.assertEqual([row[:2] for row in shown(rows([*several, issue(7, batchId=None)], main))], [(0, None), (1, 'queue'), (1, None), (0, None)])
+        # The conversation does not hold any of it if it is unknown, in another view, or itself part of a workflow.
+        for projections in ([issue(38, startingSession=None), issue(39, startingSession=None)], [issue(38, archived=True), issue(39, archived=True)],
+                            [issue(38), issue(39), issue(40, batchId=None, startingSession=None, sessions=[dict(agent='codex', id=A, role='coordinator')])]):
+            self.assertIn((0, 'queue', 'Queue 66666666 · 2 waiting'), shown(rows(projections, main)))
+        # A queue is never split, also if only some of its issues are cleaned up.
+        self.assertEqual([row[:2] for row in shown(rows([issue(38), issue(39, archived=True)], main))], [(0, None), (1, 'queue'), (0, None)])
+
+    def test_an_older_queue_finds_its_conversation_in_the_record_of_the_supervisor(self):
+        batch = '66666666-6666-4666-8666-666666666666'
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CX_ENV_HOME=tmp):
+            home = Path(tmp)/'data'
+            registry, queues = home/'workflows'/('a'*64), home/'supervisor'
+            for directory in (registry, queues):
+                directory.mkdir(parents=True, mode=0o700)
+                directory.parent.chmod(0o700)
+            file, queue = registry/(B+'.json'), queues/(batch+'.json')
+            value = dict(schema=1, id=B, context='a'*64, platform='codex', sessions=[], status='ready', title='Task', updated=1, batchId=batch, authorizedAt=1)
+            def starting(record, **more):
+                for path, content in ((file, dict(value, **more)), (queue, record)):
+                    path.write_text(content if isinstance(content, str) else json.dumps(content))
+                    path.chmod(0o600)
+                before = file.read_bytes()
+                row, = read_all_projections(home)
+                self.assertEqual(file.read_bytes(), before)  # Only the display knows it.
+                return row.get('startingSession')
+            self.assertEqual(starting(dict(session='codex:'+A)), A)
+            self.assertEqual(starting(dict(session='codex:'+A), startingSession=C), C)
+            for record in (dict(session='claude:'+A), dict(session='codex:x'), dict(session=None), dict(), [], 'no json'):
+                self.assertIsNone(starting(record), record)
+            self.assertIsNone(starting(dict(session='codex:'+A), batchId='../'+batch))
+            self.assertIsNone(starting(dict(session='codex:'+A), batchId=None))
+            starting(dict(session='codex:'+A))
+            queue.chmod(0o644)
+            self.assertIsNone(read_all_projections(home)[0].get('startingSession'))
+            queue.unlink()
+            self.assertIsNone(read_all_projections(home)[0].get('startingSession'))
+
     def test_private_projection_context_and_authoritative_ownership(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2306,6 +2374,49 @@ class RemovalTests(unittest.TestCase):
         self.assertTrue((self.store/'workflows'/terminal).exists())
         self.assertFalse(directory.exists())
         self.assertEqual(self.history, {('codex', other)})
+
+    def test_a_conversation_takes_its_older_queue_along(self):
+        import fcntl, uuid
+        second, batch, foreign = (str(uuid.uuid4()) for _ in range(3))
+        def prepare():
+            self.workflow(starter=None, batchId=batch)
+            self.workflow(second, None, None, batchId=batch)
+            self.history.add(('codex', A))
+            directory = self.store/'workflows'/'batches'/batch
+            directory.mkdir(parents=True)
+            (directory/'state.json').write_text(json.dumps(dict(id=batch, status='finished', plan=[dict(workflowId=i) for i in (B, second)])))
+            queues = self.home/'supervisor'
+            queues.mkdir(mode=0o700, exist_ok=True)
+            for name, session in ((batch, 'codex:'+A), (foreign, 'codex:'+C)):
+                (queues/(name+'.json')).write_text(json.dumps(dict(id=name, session=session, active=True, places=2)))
+                (queues/(name+'.json')).chmod(0o600)
+            return directory, lambda name: json.loads((queues/(name+'.json')).read_text())
+        directory, queue = prepare()
+        self.assertCountEqual(self.request()['workflows'], [B, second])
+        self.assertTrue(queue(batch)['active'])  # A look at the plan changes nothing.
+        self.assertFalse(self.remove()['warnings'])
+        self.assertFalse(directory.exists())
+        self.assertEqual(self.deleted, [C, A])
+        # The supervisor does not look for it any more, and keeps the other one.
+        self.assertEqual((queue(batch)['active'], queue(batch)['places'], queue(foreign)['active']), (False, None, True))
+        self.assertEqual(json.loads((self.home/'supervisor'/(batch+'.events.jsonl')).read_text())['by'], 'deletion')
+        # While the supervisor is busy with it, the deletion is done and says what is left to do.
+        directory, queue = prepare()
+        original = self.delete.release_queue
+        with open(self.home/'supervisor'/(batch+'.lock'), 'a') as gate, patch.object(self.delete, 'release_queue', lambda home, name: original(home, name, .1)):
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            answer = self.remove()
+            self.assertIn(f'cx workflows supervise {batch[:8]} --stop', answer['left'][0])
+            self.assertEqual(answer['warnings'], answer['left'])
+        self.assertFalse(directory.exists())
+        self.assertTrue(queue(batch)['active'])
+        # One workflow alone does not end the queue of the others.
+        directory, queue = prepare()
+        self.remove(B, workflow=True)
+        self.assertTrue(directory.exists() and queue(batch)['active'])
+        # A queue that another conversation handed over stays.
+        (self.home/'supervisor'/(batch+'.json')).write_text(json.dumps(dict(id=batch, session='codex:'+foreign, active=True)))
+        self.assertFalse(self.request()['workflows'])
 
     def test_independent_archived_claude_release(self):
         root = self.workflow(agent='claude')

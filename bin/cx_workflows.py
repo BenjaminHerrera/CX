@@ -268,10 +268,41 @@ def queue_row(batch, context, members):
                 started=min((row['started'] for row in members if row.get('started')), default=None), ended=None)
 
 
+def queue_session(home, batch):
+    """The conversation that handed over a queue, as (assistant, ID), or None. Older batches do not know it themselves."""
+    with suppress(OSError, ValueError, AttributeError, TypeError, KeyError, RecursionError):
+        file = Path(home)/'supervisor'/f'{batch}.json'
+        if UUID.fullmatch(batch) and private(file) and file.stat().st_size <= 32*1024*1024:
+            agent, _, identity = json.loads(file.read_text())['session'].partition(':')
+            if agent in ('codex', 'claude') and UUID.fullmatch(identity):
+                return agent, identity
+    return None
+
+
+def link_queues(home, rows):
+    """Show the workflows of a queue below its conversation, also if they were saved without it. This changes nothing that is saved."""
+    known = {}
+    for row in rows:
+        batch = row.get('batchId')
+        if not row.get('startingSession') and isinstance(batch, str):
+            if batch not in known:
+                known[batch] = queue_session(home, batch)
+            if known[batch] and known[batch][0] == row['platform']:
+                row['startingSession'] = known[batch][1]
+
+
+def beneath(headers):
+    """What the row of a conversation says about the workflows below it."""
+    if len(headers) == 1:
+        return dict(workflow_status=headers[0]['status'], **{name: headers[0][name] for name in ('phase', 'started', 'ended')})
+    return dict(workflow_status='ended' if all(row['status'] in OVER for row in headers) else 'open', phase='',
+                started=min((row['started'] for row in headers if row.get('started')), default=None), ended=None)
+
+
 def grouped(native, projections, expanded, predicate, sort_key, reverse=False, searching=False, skip=None):
     sources = {(r['agent'], r['id']): r for r in native if r.get('kind') != 'workflow'}
     membership = {(s['agent'], s['id']) for w in projections for s in w['sessions'] if s.get('id')}
-    groups = {}
+    groups, units, queues = {}, [], {}
     for workflow in projections:
         agent, wid = workflow['platform'], workflow['id']
         context = workflow.get('context')
@@ -319,27 +350,43 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False, s
         if not predicate(header) and not any(map(predicate, children)) or skip and not searching and skip(header):
             continue
         starter = agent, workflow.get('startingSession')
-        owner = sources.get(starter) if isinstance(starter[1], str) and starter not in membership else None
-        if owner and not stale and bool(owner.get('archived')) == archived and any(c['depth'] == 1 for c in children):
-            root = dict(owner, tree=starter, workflow_status=status, **common)
-            root, branch = groups.setdefault(starter, (root, []))
-            root['unread'] = root.get('unread') or header['unread']
-            branch.extend(sorted(children, key=lambda c: c['depth']))
+        if stale or not isinstance(starter[1], str) or starter in membership or starter not in sources:
+            starter = None
+        header['tree'] = wid
+        member = header, sorted(children, key=lambda c: c['depth']), starter
+        if batch and (context, batch) in queues:
+            queues[context, batch].append(member)
         else:
-            header['tree'] = wid
-            groups[context, wid, 'workflow'] = header, sorted(children, key=lambda c: c['depth'])
+            units.append([member])
+            if batch:
+                queues[context, batch] = units[-1]
+    # Each single workflow and each queue stands below the conversation that started it, if that is in the same view.
+    below = {}
+    for members in units:
+        headers = [header for header, _, _ in members]
+        header, children, _ = members[0]
+        starter = next((starter for _, _, starter in members if starter), None)
+        nested = starter and bool(sources[starter].get('archived')) == all(row['archived'] for row in headers)
+        if len(members) > 1:  # The issues of a queue stand below one row. Each one opens on its own.
+            context, batch = header['workflow_context'], header['batchId']
+            key, unit = ('queue', context, batch), (queue_row(batch, context, headers), [member[:2] for member in members])
+        else:
+            key, unit = (header['workflow_context'], header['id'], 'workflow'), (header, children)
+        if not nested:
+            groups[key] = unit
+            continue
+        if starter not in groups:
+            groups[starter] = dict(sources[starter], tree=starter), []
+            below[starter] = []
+        below[starter].extend(headers)
+        # The coordinator stands for its workflow.
+        groups[starter][1].extend(children if len(members) == 1 and any(c['depth'] == 1 for c in children) else [unit])
+    for starter, headers in below.items():
+        root = groups[starter][0]
+        root.update(beneath(headers), unread=bool(root.get('unread')) or any(row['unread'] for row in headers))
     for key, row in sources.items():
         if key not in membership and key not in groups and predicate(row):
             groups[key] = row, []
-    # The issues of a queue stand below one row. Each one opens on its own.
-    queues = {}
-    for key, (parent, children) in list(groups.items()):
-        if parent.get('kind') == 'workflow' and parent.get('batchId'):
-            queues.setdefault((parent.get('workflow_context'), parent['batchId']), []).append(key)
-    for (context, batch), keys in queues.items():
-        if len(keys) > 1:
-            members = [groups.pop(key) for key in keys]
-            groups['queue', context, batch] = queue_row(batch, context, [parent for parent, _ in members]), members
     result = []
 
     def order(pairs):
@@ -350,7 +397,7 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False, s
         if not searching and parent.get('tree') not in expanded:
             return
         for child in order(children) if parent.get('kind') == 'queue' else children:
-            if parent.get('kind') == 'queue':
+            if isinstance(child, tuple):
                 show(*child, deeper + 1)
             else:
                 result.append(dict(child, depth=child.get('depth', 0) + deeper) if deeper else child)
@@ -709,6 +756,7 @@ def read_all_projections(data_home):
             if len(rows) >= 256:
                 break
         supplement_projections(data_home, rows)
+        link_queues(data_home, rows)
         return rows
     except OSError:
         return []

@@ -4370,7 +4370,7 @@ class Bot:
         self.rows = [row for row in self.rows if (row['agent'], row['id']) not in removed]
         await self.removed_items(keys={(row['agent'], row['id']) for row in self.rows})
         self.menu_changed()
-        await act.reply('🗑️ Deleted. ' + ' '.join(plan['warnings']))
+        await act.reply('🗑️ Deleted. ' + ' '.join(plan['warnings'] + result.get('left', [])))
 
     async def on_remove(self, act, channel):
         talk = self.talks.get(channel)

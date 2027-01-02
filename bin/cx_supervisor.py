@@ -2301,7 +2301,7 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
         args.max_active = min([other['max'] for other in sharing(store, dict(project=project, repository=repository, share='project' if args.across_repositories else True)) if other.get('max')], default=None)
     run = runner(cx, settings)
 
-    def command(*values, timeout=600):
+    def command(*values, timeout=600, run=run):
         code, output, errors = run(*values, timeout=timeout)
         if code:
             raise Problem(words((errors.strip() or output.strip() or 'no output').split('\n')[-1].removeprefix('cx: '), 3200))
@@ -2328,7 +2328,10 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
                 options += ['--' + name.replace('_', '-'), getattr(args, name)]
         if args.board and busy:
             options += ['--without', ','.join(map(str, sorted(busy)))]
-        found = json.loads(command('workflows', 'issues', *options, '--project', project, *(['--repository', repository] if repository != project else []), *extra, '--authorize', '--background', timeout=1100).strip().split('\n')[-1])
+        # The batch runs in a container of its own. Without this, it would not know the conversation that it belongs to.
+        agent, _, starter = (args.session or '').partition(':')
+        begin = runner(cx, settings, CX_DISCORD_STARTER=starter) if starter and agent == args.cli else run
+        found = json.loads(command('workflows', 'issues', *options, '--project', project, *(['--repository', repository] if repository != project else []), *extra, '--authorize', '--background', timeout=1100, run=begin).strip().split('\n')[-1])
         kind, identity, members = 'batch', found['id'], None
     elif [option for option in extra if not option.startswith('--limits-for=') and not (args.max_rounds and option.startswith('--max-rounds='))] or args.exclusive or args.board_status:
         raise Problem('These options belong to a new batch. Give issue numbers')
