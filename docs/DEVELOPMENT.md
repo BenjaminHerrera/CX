@@ -135,8 +135,7 @@ start. `child-done` kills after child completion but before the parent result.
 `commit` and `commit-lock` kill during the writer commit and need a writer case.
 `review` kills during coordinator review. Refusal windows then require ordinary
 recovery to refuse and `--abandon-native` to succeed after the owner reaps
-leftovers. `review` requires recovery and a continued run to complete;
-see [the validation limits](CX25-VALIDATION.md#configured-two-worker-native-batches).
+leftovers. `review` requires recovery and a continued run to complete.
 
 `node tests/workflow-parent.cjs` checks optional parent delivery with fake Unix
 native transport, including actual process kills and no uncertain queue replay.
@@ -173,8 +172,7 @@ draft. No permission-mode override, login or production hook installation occurs
 `node tests/workflow-parent-claude-native.cjs --check-fixtures` runs only pure
 metadata and rendered-setup checks without a native CLI or provider. Both entries
 work from extracted editions without Git metadata. These raw-native cases are
-separate from [managed Claude delivery](WORKFLOWS.md#managed-claude-owner-delivery)
-and its [validation limits](CX25-VALIDATION.md).
+separate from [managed Claude delivery](WORKFLOWS.md#managed-claude-owner-delivery).
 
 - **Launcher, paths, mounts, installation:** run `smoke.mjs`; use live Docker
   verification for changed container/mount behavior.
@@ -360,7 +358,7 @@ clock are simulated by `tests/fixtures/queue`. If a queue stops for a new reason
 first. With the argument `machines`, GitHub gives some checks no machine for a while.
 `CX_QUEUE_TEST_KEEP=1` keeps its folder. It needs `curl`.
 
-Run `node tests/workflow.cjs`, `node tests/workflow-github.cjs` and `node tests/watch.cjs`. `node tests/workflow.cjs WORDS` runs only the tests whose name contains the words. Use `CX_NATIVE_WORKFLOW=1 node tests/workflow-native.cjs` for real Codex and Claude loopback event-to-action checks. Set `CX_TEST_TMP` to an executable temporary directory if `/tmp` is mounted noexec. No subscription login or dependency installation is involved. See [CX-25 evidence and open gates](CX25-VALIDATION.md).
+Run `node tests/workflow.cjs`, `node tests/workflow-github.cjs` and `node tests/watch.cjs`. `node tests/workflow.cjs WORDS` runs only the tests whose name contains the words. Use `CX_NATIVE_WORKFLOW=1 node tests/workflow-native.cjs` for real Codex and Claude loopback event-to-action checks. Set `CX_TEST_TMP` to an executable temporary directory if `/tmp` is mounted noexec. No subscription login or dependency installation is involved.
 
 `node tests/workflow-sessions-integration.cjs` retains its 27 integration checks
 and then runs three joint watcher/consumer interruption checks. The latter also
