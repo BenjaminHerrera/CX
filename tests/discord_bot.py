@@ -7584,6 +7584,36 @@ else:
         await self.look(bot, [dict(item, state='completed', running=False)])
         self.assertEqual([bool(self.find(channel, 'Issue \\#7:** Finished')) for channel in (one, two)], [False, True])
 
+    async def test_a_damaged_file_does_not_end_the_bot(self):
+        bot = await self.begin()
+        store, identity = module.supervisor.Store(self.data), str(uuid.uuid4())
+        for record in (dict(active=False), dict(id=5, active=True), ['x'], dict(id=str(uuid.uuid4()), active=True, workflows=7, held=dict(a=dict(x=1)))):
+            store.write(f'{uuid.uuid4()}.json', record)
+        store.write(f'{identity}.json', dict(id=identity, active=True, project=str(self.project)))
+        folder = self.data / 'conversations'
+        folder.mkdir(mode=0o700, exist_ok=True)
+        (folder / 'launch-1-1.json').write_text('{"agent": "claude", "project": "/x", "account": "work", "pid": 1e999, "started": 1, "ended": null}')
+        (folder / 'launch-2-1.json').write_text('["x"]')
+        await self.look(bot, [dict(self.ended(1, 'paused'), batch=identity)])
+        self.assertTrue(bot.workflows[0]['supervised'])
+        self.assertEqual(conversation.launches(folder), [])
+        self.assertEqual(conversation.close_notes(folder, {}, time.time()), {})
+        # Whatever else goes wrong in a look is logged, and the next look comes.
+        calls = []
+
+        async def fail(**_):
+            calls.append(1)
+            raise KeyError('id')
+        with mock.patch.object(bot, 'poll_workflows', fail), mock.patch.object(bot, 'look_for_work', fail), mock.patch.object(module, 'LOOK', 0), \
+                mock.patch.object(module.supervisor, 'ensure', side_effect=KeyError('id')):
+            loops = [asyncio.ensure_future(loop()) for loop in (bot.workflow_loop, bot.look_loop)]
+            await self.until(lambda: len(calls) > 2)
+            bot.workflows_due.set()
+            await self.until(lambda: len(calls) > 4)
+            self.assertFalse(any(loop.done() for loop in loops))
+            for loop in loops:
+                loop.cancel()
+
     async def test_a_stopped_queue_leaves_its_questions_to_the_card(self):
         bot = await self.begin()
         queue, identity = str(uuid.uuid4()), str(uuid.uuid4())

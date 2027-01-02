@@ -4888,13 +4888,14 @@ class Bot:
     def supervised(self):
         """The queues, by their batches and workflows. The supervisor of an active one answers, recovers, and asks the owner only if it has to."""
         with contextlib.suppress(supervisor.Problem, OSError):
-            records = sorted(filter(None, supervisor.Store(self.data_home).queues().values()), key=lambda record: bool(record.get('active')))
-            return {identity: record for record in records for identity in (record['id'], *(record.get('workflows') or []))}
+            records = [record for record in supervisor.Store(self.data_home).queues().values() if isinstance(record, dict) and isinstance(record.get('id'), str)]
+            return {identity: record for record in sorted(records, key=lambda record: bool(record.get('active')))
+                    for identity in (record['id'], *(record['workflows'] if isinstance(record.get('workflows'), list) else ())) if isinstance(identity, str)}
         return {}
 
     def saved_answers(self):
         """What the saved answers of active queues still wait for, by workflow and question."""
-        with contextlib.suppress(supervisor.Problem, OSError):
+        with contextlib.suppress(supervisor.Problem, OSError, AttributeError, KeyError, TypeError):  # Without them, a card only says less.
             return {(held.get('workflow'), held['question']): held['after'] for record in supervisor.Store(self.data_home).queues().values() if record and record.get('active')
                     for held in (record.get('held') or {}).values() if not held.get('given')}
         return {}
@@ -5472,10 +5473,10 @@ class Bot:
 
     async def look_loop(self):
         await self.ready.wait()
-        previous, due = {}, time.monotonic() + LOOK
+        previous, due, said = {}, time.monotonic() + LOOK, None
         while True:
             await asyncio.sleep(1)
-            with contextlib.suppress(OSError):
+            try:
                 self.sync_changes()
                 changed = await asyncio.to_thread(claude.changes, self.data_home, process_start)
                 if time.monotonic() >= due:
@@ -5485,6 +5486,12 @@ class Bot:
                 elif changed != previous:
                     await self.look_for_work(background=True, claude_only=True)
                 previous = changed
+            except OSError:
+                pass
+            except Exception as error:  # A damaged file must not end the bot, and not fill its log.
+                if type(error) is not said:
+                    self.log(f'work on the computer not looked at: {type(error).__name__}')
+                said = type(error)
 
     def activity(self):
         """(status, words) for the line under the bot's name. It never contains titles."""
@@ -5528,13 +5535,15 @@ class Bot:
         while True:
             try:
                 await self.poll_workflows()
-            except (DriverError, DiscordError, RateLimited, Uncertain, ConnectionError, OSError) as error:
-                self.log(f'workflows not updated: {redact(str(error), self.secrets)}')
+            except Fatal:
+                raise
+            except Exception as error:  # A damaged file must not end the bot.
+                self.log(f'workflows not updated: {type(error).__name__}: {redact(str(error), self.secrets)}')
             try:
                 # A restart of the computer also ended the supervisor. A card that fails must not keep it away.
                 await asyncio.to_thread(supervisor.ensure, self.data_home, self.cx)
-            except (supervisor.Problem, OSError) as error:
-                self.log(f'supervisor not started: {redact(str(error), self.secrets)}')
+            except Exception as error:
+                self.log(f'supervisor not started: {type(error).__name__}: {redact(str(error), self.secrets)}')
             self.workflows_due.clear()
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self.workflows_due.wait(), 10 if any(item.get('running') for item in self.workflows) else 45)
