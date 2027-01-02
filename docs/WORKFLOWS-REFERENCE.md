@@ -685,7 +685,7 @@ begins. If CX cannot take the brief after all, the issue stops with a question.
 - **If an issue already has a commit,** the coordinator first decides whether its content has to
   change. If so, a worker starts at once, without another review of the old commit. Otherwise
   the commit gets its checks and a fresh review. A worker also starts at once if you only raised
-  a limit and the last review left findings open. CX reviews every result of a worker before
+  a limit after a review that left findings open. CX reviews every result of a worker before
   the merge.
 - **A single workflow** needs its running container. After a reboot, recover it
   first. `--resume` continues the workflow.

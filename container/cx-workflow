@@ -1744,6 +1744,7 @@ function takeOver(state) {
   state.preset.rounds = (state.preset.rounds || 0) + 1;
   state.preset.work = randomUUID();
   delete state.preset.answer;
+  delete state.preset.revised;  // The coordinator has read the brief as it is now.
   state.status = 'ready';
   state.next = 'review';
   state.currentHead = state.workHead = git(state.worktree,['rev-parse','HEAD']);
@@ -2577,6 +2578,8 @@ function standstillQuestion(state, decision) {
 async function workAfterRevision(state, head, signal, turn = ask) {
   const p = state.preset, revised = p?.revised, base = state.reviewBase || state.base;
   if (!revised || !state.implemented) return;
+  // After a worker, also after one without a commit, nobody has reviewed its work yet. Then the findings are older than the work.
+  const reviewed = p.review?.head === head && p.review.round === p.rounds;
   let more;
   if (head !== base && state.corrections < correctionLimit(state)) {
     const {brief:before} = JSON.parse(fs.readFileSync(path.join(location(state.id),'revisions',revised.from + '.json'),'utf8'));
@@ -2584,17 +2587,19 @@ async function workAfterRevision(state, head, signal, turn = ask) {
     const changes = (revised.words ? narrativeFields : []).map(key => [key, {removed:without(before[key],state.brief[key]), added:without(state.brief[key],before[key])}])
       .filter(([, {removed, added}]) => removed.length || added.length);
     if (changes.length) {
-      const result = await turn(state,'coordinator',{head, base, ledger:findingsFor(p), review:state.feedback, report:state.report, changes:Object.fromEntries(changes),
+      const result = await turn(state,'coordinator',{head, base, reviewedHead:p.review?.head || null, ledger:findingsFor(p), review:state.feedback, report:state.report, changes:Object.fromEntries(changes),
         instruction:'The owner has changed the accepted brief after the last work, see "changes". Only decide what comes next for this commit. ' +
           'Return revise if its content has to change, because of the new text or because of an open finding in "ledger" that the new text does not settle. Say in feedback exactly what the next worker has to change or to prove. ' +
+          (reviewed ? '' : 'Nobody has reviewed this commit and the last "report" yet. "ledger" and "review" are older: they belong to "reviewedHead" or an earlier commit. Later commits or the report may have settled what is open there, so check that before you count such a finding. ') +
           'Return wait if the commit can be right as it is. Then CX runs the checks, and a fresh reviewer looks at it. You cannot approve here.'},signal);
       if (git(state.worktree,['rev-parse','HEAD']) !== head) throw Error('Head changed during review');
       journal(state,'revision-weighed',{action:result.action, summary:redact(result.summary).slice(0,240)});
-      if (['revise','implement'].includes(result.action)) more = {summary:result.summary, feedback:[result.feedback, state.feedback].filter(Boolean).join('\n\n')};
-    } else if (p.review?.head === head && p.review.blocked) more = {summary:'The last review has left findings open', feedback:state.feedback || p.review.body};
+      if (['revise','implement'].includes(result.action)) more = {summary:result.summary, feedback:[result.feedback, state.feedback].filter(Boolean).join('\n\n'), assignments:result.assignments};
+    } else if (reviewed && p.review.blocked && canonical({...before,limits:null}) === canonical({...state.brief,limits:null}) &&
+        !state.lastFailures?.some(row => row.timedOut && row.head === head))  // Other checks, or more time for one, can settle a finding.
+      more = {summary:'The last review has left findings open', feedback:state.feedback || p.review.body};
   }
-  delete p.revised;
-  if (!more) return;
+  if (!more) { delete p.revised; return; }  // Otherwise, the worker ends this. Another brief can still come before it starts.
   reviewAgain(state);
   return {head, action:'revise', ...more};
 }
@@ -5803,5 +5808,5 @@ async function main(args, dispatch, stoppedBatch) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={eachWorker,provenWorker,noteRefusal,refused,limitMessage,reviseState,changeTier,takeChoice,choiceFor,goesOnWith,takeTier,findingsFor,correctionLimit,standstill,standstillQuestion,disagreement,settleTree,safeOutput,onlyHere,currentInstructions,ask,work,verdict,reviewCompletion,answerJson,codexFailure,takeGuard,resultMark,correctChecks,takeChecks,correctedBrief,batchSource,waitsOutside,githubOutage,save,prepareIssue,leftovers,workflowHeads,refreshBatch,dispatchSequential,sanitizeFeedback,runCheck,recordBashDenial,explainBlockedReview,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={workAfterRevision,eachWorker,provenWorker,noteRefusal,refused,limitMessage,reviseState,changeTier,takeChoice,choiceFor,goesOnWith,takeTier,findingsFor,correctionLimit,standstill,standstillQuestion,disagreement,settleTree,safeOutput,onlyHere,currentInstructions,ask,work,verdict,reviewCompletion,answerJson,codexFailure,takeGuard,resultMark,correctChecks,takeChecks,correctedBrief,batchSource,waitsOutside,githubOutage,save,prepareIssue,leftovers,workflowHeads,refreshBatch,dispatchSequential,sanitizeFeedback,runCheck,recordBashDenial,explainBlockedReview,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});
