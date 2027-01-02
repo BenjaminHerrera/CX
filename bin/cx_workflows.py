@@ -57,13 +57,34 @@ def private(path, directory=False):
     return st.st_uid == os.getuid() and not st.st_mode & 0o077 and (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode))
 
 
+def service_instance(marker):
+    if not private(marker) or marker.stat().st_size > 4096:
+        return None
+    instance = json.loads(marker.read_text()).get('instance')
+    return instance if isinstance(instance, str) and re.fullmatch('[a-f0-9]{32}', instance) else None
+
+
+def missing_service(marker, snapshot):
+    """Display only. Whether Docker knows no container with the label of this service any more."""
+    try:
+        instance = service_instance(marker)
+        if not instance or time.time() - marker.stat().st_mtime < 60:  # Its container can still be on the way.
+            return False
+        if 'services' not in snapshot:
+            snapshot['services'] = None
+            snapshot['services'] = set(subprocess.check_output(
+                ['docker', 'ps', '-a', '--filter', 'label=io.cx.workflow.instance',
+                 '--format', '{{.Label "io.cx.workflow.instance"}}'], stderr=subprocess.DEVNULL, timeout=3).split())
+        return snapshot['services'] is not None and instance.encode() not in snapshot['services']
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return False
+
+
 def stopped_service(marker, snapshot):
     """Display only. Match a stopped service by its exact Docker label."""
     try:
-        if not private(marker) or marker.stat().st_size > 4096:
-            return False
-        instance = json.loads(marker.read_text()).get('instance')
-        if not isinstance(instance, str) or not re.fullmatch('[a-f0-9]{32}', instance):
+        instance = service_instance(marker)
+        if not instance:
             return False
         if 'stopped' not in snapshot:
             snapshot['stopped'] = set()
@@ -76,9 +97,18 @@ def stopped_service(marker, snapshot):
         return False
 
 
+def ends_deleted(command):
+    """Whether this command only ends a workflow, because its container was deleted."""
+    return command.endswith('--container-gone') or command.startswith('cx workflows remove ')
+
+
 def recovery_summary(command):
     if ' issues --resume ' in command:
         return 'The batch stopped between actions.'
+    if command.endswith('--container-gone'):
+        return 'The container of this workflow was deleted, so it cannot continue. Check on GitHub what its last step did. Then this cancels it and keeps its files.'
+    if command.startswith('cx workflows remove '):
+        return 'The container of this workflow was deleted, so it cannot continue. This ends it, and asks before it deletes work that is only here.'
     end = 'giving up its turn' if command.endswith('--abandon-native') else 'continuing'
     return f'The workflow was interrupted, and CX checks that the earlier worker has stopped before {end}.'
 
@@ -104,15 +134,18 @@ def pending_intent(root, active):
         return False
 
 
-def next_command(row, status, managed=True, root=None):
-    """Derive guidance from observed state, never from an error or a suggested command."""
+def next_command(row, status, managed=True, root=None, saved=None, missing=False):
+    """Derive guidance from observed state, never from an error or a suggested command.
+
+    `missing` says that the container of a single workflow was deleted, and `saved` is the status in its records.
+    """
     batch = row.get('batchId')
     if isinstance(batch, str) and UUID.fullmatch(batch):
         if status in ('stopped', 'interrupted', 'ready', 'waiting') and not (
                 row.get('active') or row.get('action') or row.get('consumer') or
                 row.get('busy') or (row.get('github') or {}).get('intent')):
             return f'cx workflows issues --resume {batch} --authorize --background'
-    if status in ('interrupted', 'needs-recovery', 'stopped'):
+    if status in ('interrupted', 'needs-recovery', 'stopped') or missing and status == 'blocked':
         prefix = 'cx workflows' if managed or batch else 'cx-workflow'
         spawn = (row.get('active') or {}).get('nativeSpawn') or {}
         unresolved = row.get('unresolvedChild') is True
@@ -127,6 +160,10 @@ def next_command(row, status, managed=True, root=None):
                 unresolved = pending_intent(root, row['active'])
             else:
                 unresolved = spawn.get('child') or spawn.get('children') or pending_intent(root, row['active'])
+        if missing and not batch:  # See cancel_removed in cx-workflow-host.py for what it can cancel.
+            dispatched = spawn.get('phase') == 'implement' or row.get('unresolvedChild') is True
+            return (f"cx workflows recover {row['id']} --reconciled --container-gone" if saved in ('waiting', 'needs-recovery') and not dispatched
+                    else f"cx workflows remove {row['id']}")
         abandon = ' --abandon-native' if unresolved and not (row.get('github') or {}).get('intent') else ''
         return f"{prefix} recover {row['id']} --reconciled{abandon}"
     return None
@@ -206,7 +243,7 @@ def read_projections(directory, context, snapshot=None):
                 failures = row.get('checkFailures')
                 row['checkFailures'] = [display_text(line, 242) for line in failures[:12]
                                         if isinstance(line, str)] if isinstance(failures, list) else []
-                service = root/(row['id']+'.service.json')
+                service, saved = root/(row['id']+'.service.json'), row['status']
                 stopped = row['status'] in ('ready', 'running', 'waiting', 'initializing', 'paused') and stopped_service(service, snapshot)
                 # Projections expose only bounded flags, never raw actions or GitHub records.
                 row.pop('active', None)
@@ -218,6 +255,8 @@ def read_projections(directory, context, snapshot=None):
                     row.update(status='interrupted', summary=summary,
                                notice=dict(id=signature, status='interrupted', summary=summary, delivery='ui-only'))
                 command = next_command(row, row['status'], service.exists())
+                if command and missing_service(service, snapshot):
+                    command = next_command(row, row['status'], saved=saved, missing=True)
                 if command:
                     row.update(nextCommand=command, summary=recovery_summary(command))
                     if isinstance(row.get('notice'), dict) and row['notice'].get('status') == 'interrupted':
@@ -740,7 +779,7 @@ def supplement_projection(row, store):
             # A kill can leave the projection behind either hook consumption
             # or publication of the durable foreground proof.
             if row.get('nextCommand') and row.get('action') == (state.get('active') or {}).get('id'):
-                command = next_command(state, row['status'], row['nextCommand'].startswith('cx workflows'), root)
+                command = next_command(state, row['status'], row['nextCommand'].startswith('cx workflows'), root, state.get('status'), ends_deleted(row['nextCommand']))
                 if command and command != row['nextCommand']:
                     row.update(nextCommand=command, summary=recovery_summary(command))
                     if row.get('notice'):

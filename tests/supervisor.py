@@ -54,7 +54,7 @@ class World:
         self.lock_file.touch(0o600)
         self.states = {}
         self.by_assistant = []
-        self.log, self.failing, self.refuse, self.processes, self.on, self.service = [], None, {}, {}, {}, 'running'
+        self.log, self.failing, self.refuse, self.processes, self.on, self.service, self.command = [], None, {}, {}, {}, 'running', None
         self.now, self.told, self.bot, self.decision, self.step_number = 1_800_000_000.0, [], True, None, 0
         self.think = lambda record, values: self.decision(values)
         self.live(True)
@@ -147,7 +147,7 @@ class World:
         number = next((n for n in self.generation if self.id(n) == target), None)
         self.by_assistant += [number] if '--by-assistant' in arguments else []
         if operation == 'status':
-            return 0, json.dumps(dict(service=self.service, nextCommand=f'cx workflows recover {target} --reconciled')), ''
+            return 0, json.dumps(dict(service=self.service, nextCommand=self.command or f'cx workflows recover {target} --reconciled')), ''
         if operation == 'leftovers':
             names = self.processes.get(number, [])
             if '--stop' in arguments:
@@ -1218,6 +1218,19 @@ class NoSilenceAndNoNoise(Case):
         world.work(1)
         self.look()
         self.assertEqual((self.states(), self.queue.open()), ({1: 'working'}, []))
+
+    def test_a_deleted_container_is_not_recovered(self):
+        from cx_workflows import next_command
+        for saved, command in (('waiting', '--container-gone'), ('ready', 'cx workflows remove ')):
+            with self.subTest(saved=saved):
+                world = self.begin(1, kind='workflows')
+                world.service, world.command = 'stopped', next_command(dict(id=world.id(1)), 'interrupted', saved=saved, missing=True)
+                self.look(1, 60)
+                self.assertEqual(self.did(), [])
+                told, = self.texts()
+                self.assertIn(command, told)
+                self.assertIn('was deleted, so it cannot continue', told)
+                self.assertNotIn('To continue', told)
 
     def test_docker_does_not_answer(self):
         world = self.begin(1, kind='workflows')

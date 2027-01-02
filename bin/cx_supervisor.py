@@ -25,7 +25,7 @@ import tomllib
 import uuid
 from pathlib import Path
 
-from cx_workflows import NO_ANSWER, UUID, display_text, own_scope, save_folders, save_login, saved_login, tiers
+from cx_workflows import NO_ANSWER, UUID, display_text, ends_deleted, own_scope, recovery_summary, save_folders, save_login, saved_login, tiers
 
 SCHEMA = 1
 INTERVAL = 60                # Seconds between two looks. A standstill has to be noticed within five minutes
@@ -116,6 +116,10 @@ def moment(text):
 
 def words(value, limit=600):
     return display_text(' '.join(str(value or '').split()), limit)
+
+
+def way_on(command, go_on):
+    return f'{recovery_summary(command)} Run: {command}' if ends_deleted(command) else f'{go_on}: {command}'
 
 
 # What the owner allows
@@ -1225,7 +1229,7 @@ class Queue:
     def may_recover(self, item):
         """Whether the owner leaves this recovery to CX, and CX can do it at all."""
         policy, command = self.record['policy'], (item['row'] or {}).get('nextCommand') or ''
-        return policy['recover'] and (not (item['row'] or {}).get('refused') or bool((item.get('entry') or {}).get('again'))) and ('--abandon-native' not in command or policy['abandon']) and '--container-gone' not in command
+        return policy['recover'] and (not (item['row'] or {}).get('refused') or bool((item.get('entry') or {}).get('again'))) and ('--abandon-native' not in command or policy['abandon']) and not ends_deleted(command)
 
     def told(self, state, incident, key, text):
         """Tell the owner once. It only counts when the message has arrived, also if the incident has ended by then."""
@@ -1244,7 +1248,7 @@ class Queue:
             if incident.get('asked') != command:
                 incident['asked'] = command
                 self.notify(incident, f'{name} was interrupted.{reason} This is the second time in a row, and the same words would be refused again. CX does not reword them to get around that. '
-                            f'Change the issue or its brief, or ask the provider for access. To try it once more, run: {command}' if row.get('refused') else f'{name} was interrupted.{reason} To continue, inspect it and run: {command}')
+                            f'Change the issue or its brief, or ask the provider for access. To try it once more, run: {command}' if row.get('refused') else f'{name} was interrupted.{reason} {way_on(command, "To continue, inspect it and run")}')
             return
         if incident.get('due'):  # It was just accepted. See follow_up().
             if incident.get('mark') == row['progress']:
@@ -1340,7 +1344,7 @@ class Queue:
         if limit['at'] is None:
             limit['at'] = now + LIMIT_WAITS[min(limit['count'], len(LIMIT_WAITS) - 1)]
             if not incident['retries']:
-                self.notify(incident, f'{incident["summary"]} New issues of this queue wait as well. To continue later, run: {command}')
+                self.notify(incident, f'{incident["summary"]} New issues of this queue wait as well. {way_on(command, "To continue later, run")}')
             elif limit['count'] and limit['count'] % 12 == 0:
                 self.notify(incident, f'{self.name(item)} still cannot go on, after {limit["count"]} tries. {words(row.get("stopReason"), 300)} CX keeps trying every two hours.')
             elif not any(known.get('notice') for known in self.open('limit')) and limit['count'] == 0:

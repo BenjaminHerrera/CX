@@ -357,7 +357,7 @@ Existing workflows keep their saved limits and usage when CX is upgraded.
 | The issue demands evidence that no worker can deliver, for example from a physical device, a deployment or production data | Say whether it can be finished without it. CX asks this before the first worker starts, and never an assistant |
 | A [sensitive path](#sensitive-paths) changed | Review the files and approve exact paths in the brief |
 | The first worker made no commit at all | Revise the brief |
-| Reviewer and worker do not agree, and the worker changed nothing | Say whether it has to change or is fine as it is. The next reviewer gets your answer |
+| Reviewer and worker do not agree, and the worker changed nothing | Say whether it has to change or is fine as it is. [Your answer](#brief-revisions) then reaches a worker or a reviewer |
 | Two rounds in a row brought nothing new, also after the coordinator said how to go on. More with [higher limits](WORKFLOWS.md#limit-tiers) | Say how to continue, or allow more |
 | The round limit is reached | Choose a [higher tier](WORKFLOWS.md#limit-tiers) for the issue, raise `limits.correctionRounds` up to 100, or finish manually |
 | GitHub gave a check [no machine](#checks-without-a-machine) | Nothing. The issue waits and does not ask |
@@ -461,8 +461,10 @@ tests and quote a short message as evidence.
 Keep logs private. Redaction cannot recognize every secret. A timeout or
 launch failure still stops the run, with diagnostics saved for inspection.
 
-A worker can run `cx-workflow checks` in the worktree to run the same tests.
-This prints names and exit codes, and records nothing.
+CX tells each worker to run only the tests that belong to its change, because CX runs all
+checks itself on the commit afterwards. Only these results count. A worker can run
+`cx-workflow checks NAME` in the worktree to repeat one check as CX runs it, or
+`cx-workflow checks` for all of them. This prints names and exit codes, and records nothing.
 
 <a id="limits"></a>
 <a id="limits-and-defaults"></a>
@@ -680,6 +682,11 @@ begins. If CX cannot take the brief after all, the issue stops with a question.
 - **Afterwards** the workflow is `paused`, the revision number goes up, and
   earlier approvals and test results no longer count. The old brief is kept.
   Used rounds are not given back.
+- **If an issue already has a commit,** the coordinator first decides whether its content has to
+  change. If so, a worker starts at once, without another review of the old commit. Otherwise
+  the commit gets its checks and a fresh review. A worker also starts at once if you only raised
+  a limit and the last review left findings open. CX reviews every result of a worker before
+  the merge.
 - **A single workflow** needs its running container. After a reboot, recover it
   first. `--resume` continues the workflow.
 - **An issue in a batch** cannot use `--resume`. Revise it, then resume the
@@ -1346,13 +1353,17 @@ reset or you signed in again.
 workflow again. The workflow stays idle until the recovery is done. A pause and
 a final state survive any number of restarts.
 
-If the container was deleted, `cx workflows` cannot continue the workflow. Check
-that no worker runs and what happened on GitHub, then run
-`cx workflows recover ID --reconciled --container-gone` to cancel a workflow in
-`waiting` or `needs-recovery`. In another active state, run
-`cx-workflow cancel ID` inside CX instead. CX refuses `--container-gone` if a
-live or unverified consumer, a recovery lock, an open request or a native worker is left. Afterwards,
-`issue NN --restart` starts a new run.
+If the container was deleted, `cx workflows` cannot continue the workflow. `cx workflows status ID`
+then names the command that ends it. Check what happened on GitHub first.
+
+- `cx workflows recover ID --reconciled --container-gone` cancels a workflow in `waiting` or
+  `needs-recovery` and keeps its files. CX refuses it if a live or unverified consumer, a recovery
+  lock, an open request or a native worker is left. Afterwards, `issue NN --restart` starts a new run.
+- `cx workflows remove ID` works in every state. It ends the workflow and deletes it, and
+  [asks before it deletes work](SESSIONS.md#delete-a-conversation-with-everything-beneath-it) that
+  is not on GitHub.
+- To keep the files of a workflow in another state, run `cx-workflow cancel ID` inside CX. If it
+  says that the workflow remains in `needs-recovery`, the first command finishes the cancellation.
 
 <a id="security-properties"></a>
 

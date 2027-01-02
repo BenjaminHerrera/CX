@@ -773,7 +773,7 @@ If CX refuses, the message tells you why. The
 | `authentication failed` | Sign in with `cx --agent CLI --account NAME --login`, then recover |
 | `No Git author identity` | [Set name and email](#before-you-start), then recover |
 | `GitHub write outcome unresolved` | GitHub shows neither the new nor the old state yet. Try it again after two minutes. If it stays, check the outcome on GitHub |
-| `container missing` | The container was deleted. Check stopped workers and GitHub writes. For `waiting` or `needs-recovery`, run `cx workflows recover ID --reconciled --container-gone` to cancel. For other active states use `cx-workflow cancel ID` inside CX |
+| `container missing` | The container was deleted, so the workflow cannot continue. Check what it did on GitHub, then run the command that `cx workflows status ID` names. It [cancels or removes](WORKFLOWS-REFERENCE.md#restarted-and-missing-containers) the workflow |
 
 <a id="abandoning-an-unresolved-native-worker"></a>
 

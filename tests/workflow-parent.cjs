@@ -261,6 +261,18 @@ async function main(){
   assert.deepEqual(bodies.map(body=>/^Outdated: revision 2 is current\. Take no action/m.test(body)),[false,true,false]);
 assert.equal(parent.projection(f.state.id).delivery,'received');
  }finally{if(running){parent.stop(f.state.id);await running.catch(()=>{});}await f.close();}});
+ await test('an older state of the same revision does not report an outcome twice',async()=>{const f=await fixture();try{
+  // The workflow saves, and a receiver looks a moment later with the state that it read before.
+  const states=[['blocked','Which colour?'],['ready','Which colour?'],['blocked','Which size?']].map(([status,error])=>{Object.assign(f.state,{status,error});runtime.save(f.state);return structuredClone(f.state);});
+  const told=()=>parent.ledger(f.state.id).pending.map(row=>row.summary);
+  assert.deepEqual(told(),['Which colour?','Which size?']);
+  for(const old of states)assert.equal(parent.observe(old).error,null);
+  assert.deepEqual(told(),['Which colour?','Which size?']);
+  // The same question once more, after something else, is news. So is one of a CX version that does not count its saves.
+  for(const [status,error] of [['ready',null],['blocked','Which size?']]){Object.assign(f.state,{status,error});runtime.save(f.state);}
+  assert.deepEqual(told(),['Which colour?','Which size?','Which size?']);
+  parent.observe({...structuredClone(f.state),error:'Which shape?'});assert.equal(told().at(-1),'Which shape?');
+ }finally{await f.close();}});
  await test('a notice from before a revision says so within its bound and only once',async()=>{const f=await fixture();try{
   const dir=path.dirname(f.file),file=path.join(dir,'parent-notices.json');
   f.state.status='blocked';f.state.decisions='x'.repeat(400);f.save();parent.observe(f.state);
@@ -368,6 +380,16 @@ assert.equal(parent.projection(f.state.id).delivery,'received');
    parent.stop(f.state.id);await running;running=null;
    assert.equal(parent.record(path.join(path.dirname(f.file),'parent.json')).status,'stopped');assert(!fs.existsSync(owner));
   }finally{clearTimeout(timer);if(running)await running.catch(()=>{});await f.close();}
+ });
+ await test('a registration waits for a target lock that is busy for more than half a second',async()=>{
+  const f=await fixture();let timer;
+  try{
+   const first=await parent.register(f.state,f.target,runtime.captureIdentity,{authorize:true});
+   const lock=path.join(first.binding.home,'cx-parent-delivery',parent.hash(JSON.stringify([first.target.endpoint.path,first.target.threadId]))+'.json.lock');
+   parent.atomic(lock,parent.processIdentity());timer=setTimeout(()=>fs.unlinkSync(lock),900);
+   const second=await parent.register(f.state,f.target,runtime.captureIdentity,{authorize:true});
+   assert.notEqual(second.id,first.id);assert(!fs.existsSync(lock));
+  }finally{clearTimeout(timer);await f.close();}
  });
  await test('shared notice publication heals a missed UI entry even after its state signature was seen',async()=>{
   const f=await fixture();try{process.env.CX_WORKFLOW_PROJECTION_DIR=path.join(f.dir,'projection');process.env.CX_WORKFLOW_CONTEXT='a'.repeat(64);const sessions=require('../container/cx-workflow-sessions.cjs');f.state.status='blocked';f.state.decisions='First';f.save();sessions.publish(f.state);const file=path.join(path.dirname(f.file),'parent-notices.lock');parent.atomic(file,parent.processIdentity());f.state.decisions='Second';f.save();sessions.publish(f.state);fs.unlinkSync(file);sessions.publish(f.state);const ledger=parent.record(path.join(path.dirname(f.file),'parent-notices.json')),ui=parent.record(path.join(process.env.CX_WORKFLOW_PROJECTION_DIR,f.state.id+'.outbox.json'));assert.equal(ledger.pending.length,2);assert.equal(ui.entries.length,2);assert.equal(ui.entries.at(-1).id,ledger.latest.id);assert.equal(ui.entries.at(-1).summary,'Second');assert.equal(f.queue().length,0);}finally{await f.close();}

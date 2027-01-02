@@ -652,9 +652,11 @@ if(prompt.startsWith('CX execution preflight')){
   if(process.env.CANCEL_BATCH){
     const env={...process.env};
     const child=JSON.parse(fs.readFileSync(env.CX_WORKFLOW_HOME+'/'+env.CX_WORKFLOW_ID+'/state.json'));
-    delete env.CX_WORKFLOW_ID;
-    require('node:child_process').execFileSync(process.execPath,[env.CANCEL_BATCH,'cancel',child.batchId],{env,timeout:5000});
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,3000);
+    // It runs on its own, like the command of an owner. In the group of this step, the cancellation ended it as well. On a busy
+    // computer, it still held the lock of the workflow then, and the workflow could not save its end.
+    for(const name of ['CX_WORKFLOW_ID','TMPDIR'])delete env[name];
+    require('node:child_process').spawn(process.execPath,[env.CANCEL_BATCH,'cancel',child.batchId],{env,detached:true,stdio:'ignore'});
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,30000);
   }
   if(process.env.PARALLEL){
     fs.appendFileSync(process.env.POST+'.trace','+');

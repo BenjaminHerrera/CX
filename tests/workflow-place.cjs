@@ -182,6 +182,9 @@ process.exitCode = status < 400 ? 0 : 1;
         assert.ok(!preset.authorPrompt(context, plan).includes('githubStates'));
         assert.match(preset.authorPrompt({...context, githubStates:{at:'x', states:['me/other#5: issue, open']}}, plan), /never ask whether one of these is open, closed or merged[\s\S]*me\/other#5: issue, open/);
         // What CX does itself is no question, and what nobody here can deliver is one for the owner (#174).
+        // It writes what it can decide into its own brief.
+        assert.match(preset.authorPrompt(context, plan), /derive testable acceptance criteria .* name it in decisions\. Return only \{"question":.* if that is impossible/);
+        assert.match(preset.authorPrompt(context, plan), /Never ask whether you may write something into the brief/);
         assert.match(preset.authorPrompt(context, plan), /never ask who reads the history .* or who reviews: the worker and CX do/);
         assert.match(preset.authorPrompt(context, plan), /Nobody here has a physical device, .* approval of a certain person .*"onlyOwner":true/);
       }
