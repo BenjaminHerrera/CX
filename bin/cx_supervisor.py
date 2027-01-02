@@ -844,7 +844,7 @@ class Queue:
             return f'cx workflows status {item["id"]}'
         if self.record['kind'] == 'batch':
             return f'cx workflows issues --resume {self.record["id"]} --authorize --background'
-        return item['row'].get('nextCommand') or f'cx workflows resume {item["id"]}'
+        return (item['row'] or {}).get('nextCommand') or f'cx workflows resume {item["id"]}'
 
     def handle_question(self, item, now):
         question, policy, entry = item['row'].get('question'), self.record['policy'], item['entry']

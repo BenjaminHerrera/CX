@@ -3284,6 +3284,14 @@ class Records(Case):
                 cx('supervise', *arguments)
         self.assertEqual((self.store.root.stat().st_mode & 0o777, {file.stat().st_mode & 0o777 for file in self.store.root.iterdir()}), (0o700, {0o600}))
 
+    def test_a_single_workflow_whose_files_are_gone(self):
+        world = self.begin(7, kind='workflows')
+        self.look()
+        world.remove(7)
+        self.look(1, 60)
+        self.assertEqual(self.record['clocks'].get('failures'), 0)
+        self.assertEqual([text for text in self.texts() if 'Error' in text], [])
+
     def test_a_queue_knows_the_conversation_that_started_it(self):
         extras, started = [], []
 

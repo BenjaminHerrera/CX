@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import shutil
 import socket
 import socketserver
 import subprocess
@@ -375,7 +376,12 @@ os.read(0, 1)
         self.assertEqual(shown(rows(several, main)), [(0, None, 'Main'), (1, 'queue', name), (0, None, 'Other')])
         opened = rows(several, main, queue, several[0]['id'])
         self.assertEqual([(depth, kind) for depth, kind, _ in shown(opened)], [(0, None), (1, 'queue'), (2, 'workflow'), (2, 'workflow'), (3, None), (2, 'workflow'), (0, None)])
-        self.assertEqual(rows([issue(37, 'completed'), issue(38, 'cancelled')])[0]['workflow_status'], 'ended')
+        # Once all have ended, the time stands still. The times of older workflows can have another form.
+        ended = [issue(37, 'completed', authorizedAt='2026-02-01T00:00:00Z', reportedAt='2026-02-01T01:00:00Z'), issue(38, 'cancelled', authorizedAt=1769904000+1800, reportedAt=1769904000+7200)]
+        for row in rows(ended, main)[:2]:
+            self.assertEqual((row.get('workflow_status') or row['status'], elapsed_seconds(row['started'], row['ended'])), ('ended', 7200))
+        self.assertIsNone(rows([*ended, issue(39)])[0]['ended'])
+        self.assertIsNone(rows([issue(37, authorizedAt='odd'), issue(38)])[0]['started'])
         # A single workflow of the same conversation stands beside the queue.
         self.assertEqual([row[:2] for row in shown(rows([*several, issue(7, batchId=None)], main))], [(0, None), (1, 'queue'), (1, None), (0, None)])
         # The conversation does not hold any of it if it is unknown, in another view, or itself part of a workflow.
@@ -2414,9 +2420,35 @@ class RemovalTests(unittest.TestCase):
         directory, queue = prepare()
         self.remove(B, workflow=True)
         self.assertTrue(directory.exists() and queue(batch)['active'])
+        # A damaged record does not stop the deletion halfway.
+        file = self.home/'supervisor'/(batch+'.json')
+        file.write_text(json.dumps(dict(queue(batch), sequence='7')))
+        self.assertIn('--stop', self.remove()['left'][0])
+        # Without its environment, a queue has nothing left either.
+        directory, queue = prepare()
+        kept = self.store.rename(self.store.with_name('kept'))
+        self.assertFalse(self.remove()['left'])
+        self.assertFalse(queue(batch)['active'])
+        shutil.rmtree(kept)
+        directory, queue = prepare()
         # A queue that another conversation handed over stays.
         (self.home/'supervisor'/(batch+'.json')).write_text(json.dumps(dict(id=batch, session='codex:'+foreign, active=True)))
         self.assertFalse(self.request()['workflows'])
+
+    def test_single_workflows_of_a_queue_are_released_with_the_last_one(self):
+        import uuid
+        other, missing = str(uuid.uuid4()), str(uuid.uuid4())
+        self.workflow()
+        self.workflow(other, A, None)
+        queues = self.home/'supervisor'
+        queues.mkdir(mode=0o700)
+        file = queues/(B+'.json')
+        file.write_text(json.dumps(dict(id=B, kind='workflows', workflows=[B, other, missing], active=True)))
+        file.chmod(0o600)
+        self.remove(other, workflow=True)
+        self.assertTrue(json.loads(file.read_text())['active'])  # One is left.
+        self.remove()
+        self.assertFalse(json.loads(file.read_text())['active'])
 
     def test_independent_archived_claude_release(self):
         root = self.workflow(agent='claude')
