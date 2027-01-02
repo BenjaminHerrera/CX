@@ -527,8 +527,10 @@ directory can still identify a workflow worktree by its UUID under the
 default or configured workflow root.
 The bot checks the Codex rollout header or the first Claude record with a
 working directory within 50 lines, with a 4 MiB limit per file. For Codex,
-the session UUID precedes any optional rollout UUID suffix. The bot does not
-read compressed rollouts, so they supply no evidence. The directory counts
+the session UUID precedes any optional rollout UUID suffix. The history helper
+reads the header of compressed rollouts with the same limit and reports where
+conversations without a terminal began. A conversation with two such files has
+no evidence. The directory counts
 only for a conversation that started without a terminal, as workers do
 (`codex exec` with its agents, or `claude --print`), and only while the
 workflow runs or after its records are gone. A finished workflow has recorded

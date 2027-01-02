@@ -1591,20 +1591,26 @@ class Menu(Case):
         cleaned = self.workflow('codex', 'completed')
         (cleaned / 'state.json').unlink()
         cwd = f'/cx-env/workflows/{cleaned.name}/worktree'
-        for name in ('mine', 'suffix', 'plain'):
+        starts = {}
+        for name in ('mine', 'suffix', 'plain', 'compressed', 'elsewhere', 'both'):
             identity = self.ONE if name == 'mine' else str(uuid.uuid4())
             ConversationFile(self.data, 'codex', identity).note(str(self.project), 'work')
             records.append(dict(agent='codex', id=identity, name=name, archived=True))
-            file = self.native_start('codex', identity, '/workspace' if name == 'mine' else cwd, archived=True)
+            if name in ('compressed', 'elsewhere', 'both'):
+                starts[identity] = '/workspace' if name == 'elsewhere' else cwd
+                if name != 'both':
+                    continue
+            file = self.native_start('codex', identity, '/workspace' if name in ('mine', 'both') else cwd, archived=True)
             if name == 'suffix':
                 file.rename(file.with_name(f'{file.stem}_{self.ONE}.jsonl'))
+        (self.home / 'starts.json').write_text(json.dumps(starts))
         self.rows(*records)
         bot = await self.begin()
         await self.until(lambda: bot.rows)
         bot.view['archived'] = True
-        self.assertEqual([row['name'] for row in bot.visible()], ['mine'])
+        self.assertEqual([row['name'] for row in bot.visible()], ['mine', 'elsewhere', 'both'])  # A plain file counts more.
         bot.store.state['show_workflows'] = True
-        self.assertEqual([row['name'] for row in bot.visible() if row.get('workflow')], ['suffix', 'plain'])
+        self.assertEqual([row['name'] for row in bot.visible() if row.get('workflow')], ['suffix', 'plain', 'compressed'])
 
     async def test_completed_workflow_channels_follow_native_titles_and_replies(self):
         agents = ('claude', 'codex')

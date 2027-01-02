@@ -173,9 +173,19 @@ def unattended(agent, start):
     return source == 'exec' or isinstance(source, dict) and 'subagent' in source
 
 
-def native_worktrees(home, keys, roots):
-    """Read just the starting directory. A later cd says nothing about membership."""
+def native_worktrees(home, keys, roots, compressed):
+    """Read just the starting directory. A later cd says nothing about membership.
+
+    compressed: where Codex conversations without a terminal began. The history
+    helper reads those files, because Python here may not know their format.
+    """
     result, seen = {}, set()
+
+    def member(key, cwd):
+        path = Path(cwd)
+        if path.name == 'worktree' and UUID.fullmatch(path.parent.name) and path.parent.parent in roots:
+            result[key] = path.parent.name
+
     for agent, patterns in [('codex', ('sessions/*/*/*/*.jsonl', 'archived_sessions/*.jsonl')),
                             ('claude', ('projects/*/*.jsonl',))]:
         directory = home / 'history' / agent
@@ -215,10 +225,12 @@ def native_worktrees(home, keys, roots):
                                 break
                             start, cwd = record, record['cwd']
                         if isinstance(cwd, str) and unattended(agent, start):
-                            path = Path(cwd)
-                            if path.name == 'worktree' and UUID.fullmatch(path.parent.name) and path.parent.parent in roots:
-                                result[key] = path.parent.name
+                            member(key, cwd)
                         break
+    for identity, cwd in compressed.items():
+        key = 'codex', identity
+        if key in keys and key not in seen and isinstance(cwd, str):
+            member(key, cwd)
     return result
 
 
@@ -256,7 +268,7 @@ def stored_workflows(env_home, roots):
                     continue
 
 
-def workflow_membership(home, environment, stores, keys):
+def workflow_membership(home, environment, stores, keys, compressed):
     """Join exact participants and original worktrees to host-authorized project stores."""
     workflows, participants, recorded = {}, {}, set()
     contexts = {hashlib.sha256(os.fsencode(home) + b'\0' + os.fsencode(store)).hexdigest(): store
@@ -306,7 +318,7 @@ def workflow_membership(home, environment, stores, keys):
     # A finished workflow has recorded its participants. Anyone else in its folder
     # is a user. The folder counts while the workflow runs, because a new worker can
     # be missing for a moment, and after a cleanup, when the records are gone.
-    for key, wid in native_worktrees(home, keys - participants.keys(), roots).items():
+    for key, wid in native_worktrees(home, keys - participants.keys(), roots, compressed).items():
         if wid not in recorded or workflows[wid]['active']:
             participants[key] = wid
     for agent, identity in displayed_claims(home, keys):
@@ -2169,7 +2181,7 @@ class Bot:
                      if r.get('id') and self.allowed(r['project'])
                      and (not r.get('new') or time.time() - r.get('used', 0) >= 300)]
             try:
-                snapshot = await self._history_locked('list', includeInternal=True, checkAbsent=check)
+                snapshot = await self._history_locked('list', includeInternal=True, checkAbsent=check, compressedStarts=True)
                 found = snapshot.get('rows')
                 if not isinstance(found, list) or any(not isinstance(row, dict) or row.get('agent') not in AGENTS
                                                      or not UUID.fullmatch(str(row.get('id')))
@@ -2186,7 +2198,7 @@ class Bot:
                 self.retry_at = 0
                 return
             keys = {(item['agent'], item['id']) for item in found}
-            membership = await asyncio.to_thread(workflow_membership, self.data_home, self.environment, stores, keys)
+            membership = await asyncio.to_thread(workflow_membership, self.data_home, self.environment, stores, keys, snapshot.get('starts') or {})
         rows, reasons, unadded = [], collections.Counter(), collections.Counter()
         ran = launches(self.data_home / 'conversations')
         # Count ordinary conversations even in hidden projects. Visibility
