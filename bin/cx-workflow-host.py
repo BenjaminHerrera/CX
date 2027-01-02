@@ -110,8 +110,9 @@ def store_identity(store):
 
 
 STOPPED_REVISION = 'Revision requires the matching running workflow service'
-MISSING = ('Workflow service container missing. After verifying all remote writes and stopped workers, '
-           'for waiting or needs-recovery use cx workflows recover ID --reconciled --container-gone to cancel. For other active states use cx-workflow cancel ID inside CX')
+MISSING = ('Workflow service container missing. It cannot continue. After verifying all remote writes and stopped workers, '
+           'for waiting or needs-recovery use cx workflows recover ID --reconciled --container-gone to cancel. For other active states use cx-workflow cancel ID inside CX. '
+           'cx workflows remove ID ends it in every state, and asks before it deletes work')
 
 
 def missing_container(result, row):
@@ -671,7 +672,7 @@ def answer(registry, workflow, options):
     try:
         result = revise()
     except ValueError as error:
-        if str(error) == STOPPED_REVISION or str(error) == MISSING:
+        if str(error) == STOPPED_REVISION:
             raise ValueError('The container of this workflow is stopped, for example after a restart of the computer. Run '
                              f'cx workflows recover {workflow} --reconciled on your computer. CX then asks again') from None
         # Before CX 2.7.0, a brief without a plan was refused. Nothing has changed, and the planner replaces these words.
@@ -838,7 +839,7 @@ def heads(state):
     return workflow_heads(state)
 
 
-def stored_control(workflow, operation, container_id=None, *, registered=True):
+def stored_control(workflow, operation, container_id=None, *, registered=True, missing=False):
     store = os.environ.get('CX_WORKFLOW_HOST_STORE')
     if not store:
         raise ValueError('Workflow host mapping unavailable')
@@ -851,7 +852,7 @@ def stored_control(workflow, operation, container_id=None, *, registered=True):
     if operation in ('pause', 'cancel', 'resume'):
         if state.get('status') in ('completed', 'cancelled', 'failed'):
             raise ValueError(f"Workflow is already terminal ({state['status']})")
-        raise ValueError('Workflow service stopped; inspect worktree/events then recover --reconciled')
+        raise ValueError(MISSING if missing else 'Workflow service stopped; inspect worktree/events then recover --reconciled')
     if operation == 'cleanup':
         if state.get('status') not in ('completed', 'cancelled', 'failed'):
             raise ValueError('Cleanup requires a completed, cancelled or failed workflow')
@@ -872,7 +873,7 @@ def stored_control(workflow, operation, container_id=None, *, registered=True):
         status = display['status']
         if (registered and status in ('ready', 'running', 'waiting', 'initializing', 'paused')) or interrupted_session(display, {}):
             status = 'interrupted'
-        command = next_command(display, status, registered, root)
+        command = next_command(display, status, registered, root, state.get('status'), missing)
         if command:
             display.update(nextCommand=command, summary=recovery_summary(command))
         print(json.dumps(display, indent=2))
@@ -1124,7 +1125,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
     if operation in ('status', 'events', 'pause', 'cancel', 'resume', 'leftovers'):
         absent = inspected.returncode and re.search(r'No such (object|container):', inspected.stderr, re.I)
         if absent or (not inspected.returncode and inspected.stdout.strip() == row['instance']+' false'):
-            return stored_control(workflow, operation)
+            return stored_control(workflow, operation, missing=bool(absent))
     if inspected.returncode:
         raise ValueError('Workflow service unknown; preserve artifacts and inspect Docker before recovery')
     if operation == 'revise':
@@ -1268,7 +1269,7 @@ def execute_control(prefix, operation, workflow, reconciled, cleanup_only, aband
 
 
 def snapshots(store, all_projects, identity):
-    from cx_workflows import workflow_summary, output_lines, next_command, stopped_service, recovery_summary
+    from cx_workflows import workflow_summary, output_lines, next_command, missing_service, stopped_service, recovery_summary
 
     def directories(parent, pattern):
         try:
@@ -1304,6 +1305,8 @@ def snapshots(store, all_projects, identity):
                     row.update(resume=display['resume'])
                 if not row['running']:
                     command = next_command(display, row['state'], marker.exists(), root)
+                    if command and missing_service(marker, snapshot):
+                        command = next_command(display, row['state'], True, root, state['status'], True)
                     if command:
                         row.update(nextCommand=command, summary=recovery_summary(command))
                 rows.append(row)

@@ -1353,13 +1353,17 @@ reset or you signed in again.
 workflow again. The workflow stays idle until the recovery is done. A pause and
 a final state survive any number of restarts.
 
-If the container was deleted, `cx workflows` cannot continue the workflow. Check
-that no worker runs and what happened on GitHub, then run
-`cx workflows recover ID --reconciled --container-gone` to cancel a workflow in
-`waiting` or `needs-recovery`. In another active state, run
-`cx-workflow cancel ID` inside CX instead. CX refuses `--container-gone` if a
-live or unverified consumer, a recovery lock, an open request or a native worker is left. Afterwards,
-`issue NN --restart` starts a new run.
+If the container was deleted, `cx workflows` cannot continue the workflow. `cx workflows status ID`
+then names the command that ends it. Check what happened on GitHub first.
+
+- `cx workflows recover ID --reconciled --container-gone` cancels a workflow in `waiting` or
+  `needs-recovery` and keeps its files. CX refuses it if a live or unverified consumer, a recovery
+  lock, an open request or a native worker is left. Afterwards, `issue NN --restart` starts a new run.
+- `cx workflows remove ID` works in every state. It ends the workflow and deletes it, and
+  [asks before it deletes work](SESSIONS.md#delete-a-conversation-with-everything-beneath-it) that
+  is not on GitHub.
+- To keep the files of a workflow in another state, run `cx-workflow cancel ID` inside CX. If it
+  says that the workflow remains in `needs-recovery`, the first command finishes the cancellation.
 
 <a id="security-properties"></a>
 

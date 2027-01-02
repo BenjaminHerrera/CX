@@ -536,6 +536,51 @@ os.read(0, 1)
                             self.assertEqual('giving up its turn' in display['summary'], pending)
                             self.assertNotIn('resume', display)
 
+    def test_a_deleted_container_names_only_what_works(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
+            root, instance, name = Path(directory), 'a'*32, 'cx-workflow-'+'a'*32
+            store = root/'workflows'/B
+            store.mkdir(parents=True)
+            registry, marker = root/(B+'.service.json'), store/'host-service.json'
+            registry.write_text(json.dumps(dict(id=B, instance=instance, container=name, store=host.store_identity(directory))))
+            marker.write_text(json.dumps(dict(instance=instance)))
+            (store/'events.jsonl').touch()
+            gone = SimpleNamespace(returncode=1, stdout='', stderr='Error: No such object: '+name)
+            cancels, removes = 'cx workflows recover '+B+' --reconciled --container-gone', 'cx workflows remove '+B
+            review, work = dict(id=C, nativeSpawn=dict(phase='review')), dict(id=C, nativeSpawn=dict(phase='implement', child=A))
+            for status, active, listed, expected in (('needs-recovery', review, True, cancels), ('needs-recovery', work, True, removes), ('waiting', None, False, cancels),
+                                                     ('ready', review, False, removes), ('paused', None, False, removes), ('blocked', None, False, removes)):
+                row = dict(schema=1, id=B, platform='codex', title='task', status=status, updated=1, brief=dict(task='task', platform='codex'), context='a'*64,
+                           active=active, action=active and C, unresolvedChild=active is work)
+                for file in (root/(B+'.json'), store/'state.json'):
+                    file.write_text(json.dumps(row))
+                for file in (root/(B+'.json'), store/'state.json', registry, marker):
+                    file.chmod(0o600)
+                    os.utime(file, (10, 10))
+                with self.subTest(status=status, active=active):
+                    with patch.object(host.subprocess, 'run', return_value=gone), patch('sys.stdout', new_callable=io.StringIO) as output:
+                        host.control(directory, 'status', B)
+                        shown = [json.loads(output.getvalue())]
+                        for operation in ('pause', 'cancel', 'resume'):
+                            with self.assertRaisesRegex(ValueError, 'container missing.*remove ID'):
+                                host.control(directory, operation, B)
+                    if listed:
+                        with patch('subprocess.check_output', return_value=b'') as docker:
+                            shown += [*read_projections(directory, 'a'*64), *host.snapshots(root, False, '')[0]]
+                            self.assertEqual(docker.call_count, 2)  # Once for each list
+                            os.utime(registry)  # A new one can still be on its way, and a silent Docker says nothing.
+                            self.assertNotIn('deleted', read_projections(directory, 'a'*64)[0]['summary'])
+                            os.utime(registry, (10, 10))
+                            docker.side_effect = OSError
+                            self.assertNotIn('deleted', read_projections(directory, 'a'*64)[0]['summary'])
+                    for display in shown:
+                        self.assertEqual(display['nextCommand'], expected)
+                        self.assertIn('container of this workflow was deleted', display['summary'])
+                    if expected == cancels:  # It does what it promises.
+                        with patch.object(host.subprocess, 'run', return_value=gone):
+                            self.assertEqual(host.control(directory, 'recover', B, reconciled=True, container_gone=True), 0)
+                        self.assertEqual(json.loads((store/'state.json').read_text())['status'], 'cancelled')
+
     def test_intent_consumed_before_child_registration(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CX_ENV_HOME=tmp):
             store, data = Path(tmp)/'named+one', Path(tmp)/'data'
@@ -1446,8 +1491,9 @@ class RevisionHostTests(unittest.TestCase):
             outcome = dict(revision=5, status='paused')
             with self.assertRaisesRegex(ValueError, 'at the same time'):
                 give()
-            for outcome in (ValueError(host.STOPPED_REVISION), ValueError(host.MISSING)):
-                with self.assertRaisesRegex(ValueError, 'recover '+A+' --reconciled'):
+            for outcome, reason in ((ValueError(host.STOPPED_REVISION), 'recover '+A+' --reconciled'),
+                                    (ValueError(host.MISSING), 'container missing. It cannot continue.*cx workflows remove ID')):
+                with self.assertRaisesRegex(ValueError, reason):
                     give()
             # A running batch takes the issue back. An older one has to end first.
             save(batchId=C, batchContinue=True)
