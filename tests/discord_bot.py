@@ -7568,6 +7568,22 @@ else:
         self.assertEqual([len(self.about(bot, number)) for number in (1, 2)], [1, 1])
         self.assertEqual(len([m for m in self.discord.messages[bot.store.state['board']] if m.get('embeds')]), 2)
 
+    async def test_an_ended_queue_does_not_hide_the_active_one(self):
+        bot = await self.begin()
+        one, two = await self.talk(bot, 'first'), await self.talk(bot, 'second')
+        session = lambda channel: 'claude:' + bot.store.state['channels'][channel]['id']
+        batch, store = str(uuid.uuid4()), module.supervisor.Store(self.data)
+        item = self.ended(7, 'running', batch=batch)
+        store.write(item['id'] + '.json', dict(id=item['id'], active=False, workflows=[item['id']], project=str(self.project), session=session(one)))
+        store.write(batch + '.json', dict(id=batch, active=True, workflows=None, project=str(self.project), session=session(two)))
+        asks = dict(item, state='waiting-for-user', running=False, question=dict(id='ab12', text='Which name?', answerable=True))
+        await self.look(bot, [item], 1)
+        await self.look(bot, [asks])
+        self.assertTrue(bot.workflows[0]['supervised'])
+        self.assertEqual(self.about(bot, 7, ''), [])  # The queue looks after it.
+        await self.look(bot, [dict(item, state='completed', running=False)])
+        self.assertEqual([bool(self.find(channel, 'Issue \\#7:** Finished')) for channel in (one, two)], [False, True])
+
     async def test_a_stopped_queue_leaves_its_questions_to_the_card(self):
         bot = await self.begin()
         queue, identity = str(uuid.uuid4()), str(uuid.uuid4())

@@ -4866,8 +4866,8 @@ class Bot:
         self.store.state['looks'] = now
         self.store.save()  # Decided once, before the first message.
         for item in items:
-            queue = looked_after.get(item['id']) or looked_after.get(item.get('batch')) or {}
-            finished = item.get('state') in ENDED
+            # A workflow and its batch can both have a queue. One that is over must not hide the one that looks after it now.
+            queue = max((looked_after[key] for key in (item['id'], item.get('batch')) if key in looked_after), key=lambda record: bool(record.get('active')), default={})
             item['supervised'] = bool(queue.get('active'))
             item['asker'] = queue.get('session') if item['supervised'] or item.get('state') in ENDED else None  # The last issue can end together with its queue.
             item['waitsFor'] = saved.get((item['id'], (item.get('question') or {}).get('id')))
