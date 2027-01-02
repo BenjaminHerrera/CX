@@ -3012,6 +3012,33 @@ class Handover(Case):
         await self.until(lambda: 'Still running' not in self.footer(channel) and self.footer(channel).startswith('-# 📊 Context'))
         self.assertFalse(self.discord.buttons(self.discord.messages[channel][-1]))
 
+    async def test_background_work_of_a_followed_claude_session(self):
+        """Nobody has written in the channel, so the bot has not joined and only follows the terminal."""
+        await self.shared_claude()
+        self.claude_writes(self.claude_record('u1', 'Look at the CI'))
+        shown = lambda: [m['content'] for m in self.discord.messages[self.channel] if 'Open on your computer' in m['content']]
+        await self.poll_computer(self.bot)
+        self.assertRegex(shown()[0], r'^💻 \*\*Open on your computer\*\* · Last activity <t:\d+:R>$')
+        self.term.hook('UserPromptSubmit', prompt='Look at the CI')
+        tasks = [dict(id=f'b{n}', type='shell', status='running', description=f'Wait for {SECRET} {n}') for n in range(6)]
+        self.term.hook('Stop', last_assistant_message='I wait.', background_tasks=tasks, session_crons=[{}, {}])
+        await self.poll_computer(self.bot)
+        line = lambda n: fr'• Wait for \\\[redacted\\\] {n} · started <t:\d+:R>\n'
+        self.assertRegex(shown()[0], r'(?s)^💻 \*\*Open on your computer.*\n🔄 \*\*Running in the background\*\*\n' + ''.join(map(line, range(5))) + r'• and 1 more\n• ⏰ 2 scheduled prompts$')
+        edits = len(self.discord.requests)
+        await self.poll_computer(self.bot)
+        self.assertEqual(len(self.discord.requests), edits)  # Nothing changed.
+        # The report of a task takes it away, and the end of the session everything.
+        self.term.hook('UserPromptSubmit', prompt='<task-notification>\n<task-id>b0</task-id>\n</task-notification>')
+        await self.poll_computer(self.bot)
+        self.assertNotIn('more', shown()[0])
+        self.assertEqual(len(shown()), 1)
+        self.assertFalse(self.talk.driver)
+        self.note.write_text(json.dumps(dict(json.loads(self.note.read_text()), ended=int(time.time()))))
+        await self.poll_computer(self.bot)
+        self.assertEqual(shown(), [])
+        self.assertIn('💻 Computer session ended.', self.discord.texts(self.channel))
+
     async def test_note_for_codex(self):
         bot = await self.begin()
         channel = await self.talk(bot, 'measured', 'codex')

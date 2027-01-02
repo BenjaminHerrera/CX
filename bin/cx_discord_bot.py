@@ -555,6 +555,20 @@ def cut_question(words, limit, identity):
     return shown[:limit].rstrip('\\') + f'…\n-# The question is longer. Read all of it with `cx workflows status {identity}` on your computer.'
 
 
+def work_lines(secrets, work, workflows=(), scheduled=0):
+    """The list of what still runs in the background. work: pairs of a name and a start time."""
+    lines = []
+    for name, since in work[:5]:
+        name = text.escape(text.plain(redact(name or 'Background task', secrets), 90))
+        lines.append(f'• {name}' + (f' · started <t:{int(since)}:R>' if since else ''))
+    if len(work) > 5:
+        lines.append(f'• and {len(work) - 5} more')
+    lines += ['• 🤖 ' + text.escape(text.plain(redact(task, secrets), 90)) for task in workflows[:5]]
+    if scheduled:
+        lines.append(f'• ⏰ {scheduled} scheduled prompt' + ('s' if scheduled != 1 else ''))
+    return lines
+
+
 def workflow_words(item):
     """What a workflow does now, in words that need no knowledge of its states."""
     state, worker = item['state'], item.get('worker')
@@ -1776,16 +1790,7 @@ class Talk:
         driver, lines = self.driver, []
         if driver:
             self.context = driver.context or self.context
-            work = driver.work()
-            for name, since in work[:5]:
-                name = text.escape(text.plain(redact(name or 'Background task', self.bot.secrets), 90))
-                lines.append(f'• {name}' + (f' · started <t:{int(since)}:R>' if since else ''))
-            if len(work) > 5:
-                lines.append(f'• and {len(work) - 5} more')
-            if not self.started:
-                lines += ['• 🤖 ' + text.escape(text.plain(redact(task, self.bot.secrets), 90)) for task in driver.workflows[:5]]
-                if driver.scheduled:
-                    lines.append(f'• ⏰ {driver.scheduled} scheduled prompt' + ('s' if driver.scheduled != 1 else ''))
+            lines += work_lines(self.bot.secrets, driver.work(), *(() if self.started else (driver.workflows, driver.scheduled)))
             if lines:
                 lines.insert(0, '🔄 **Running in the background**' if self.started else '🔄 **Still running in the background**')
         record = self.record
@@ -2979,7 +2984,7 @@ class Bot:
                                      components=part.get('components', []), silent=not part.get('question'),
                                      receipt=part)
             if 'activity' in part:
-                record['computer'] = dict(message=posted['id'], at=part['activity'])
+                record['computer'] = dict(message=posted['id'], at=part['activity'], work=part.get('work', ''))
             queue.pop(0)
             if not queue:
                 record.pop('copies', None)
@@ -2989,22 +2994,24 @@ class Bot:
     def computer_words(at):
         return f'💻 **Open on your computer** · Last activity <t:{at}:R>' if at is not None else '💻 Computer session ended.'
 
-    async def computer_status(self, channel, record, at=None):
+    async def computer_status(self, channel, record, at=None, work=''):
+        """work: what runs in the background there, as far as it is known."""
         card = record.get('computer')
-        if (not card and at is None) or (card and card['at'] == at):
+        changed = card and card.get('work', '') != work
+        if (not card and at is None) or (card and card['at'] == at and not changed):
             return
-        if card and at is not None and time.time() - card.get('edited', 0) < 60:
+        if card and at is not None and not changed and time.time() - card.get('edited', 0) < 60:
             return
-        words = self.computer_words(at)
+        words = self.computer_words(at) + work
         if card:
             updated = await self.edit(channel, card['message'], words)
             if not updated or at is None:
                 record.pop('computer')
             else:
-                card.update(at=at, edited=time.time())
+                card.update(at=at, edited=time.time(), work=work)
             self.store.save()
         if at is not None and 'computer' not in record:
-            record['copies'] = [dict(content=words, activity=at)]
+            record['copies'] = [dict(content=words, activity=at, work=work)]
             await self.drain_computer(channel, record)
 
     async def follow(self, channel, record, owner, found):
@@ -3031,18 +3038,23 @@ class Bot:
                     record['tail'] = dict(stamp=page['stamp'], offset=page['offset'])
                 return
         await self.drain_computer(channel, record, page, live=True)
+        work = ''
+        if record['agent'] == 'claude':  # Codex reports this only to a session that is joined.
+            tasks, scheduled = await asyncio.to_thread(sessions.claude_work, self.data_home, found, record)
+            if lines := work_lines(self.secrets, [task[1:] for task in tasks], scheduled=scheduled):
+                work = '\n'.join(['', '🔄 **Running in the background**', *lines])
         if not page:
             if 'computer' in record and 'tail' in record:
                 # Flush a throttled update even if the file has gone quiet.
-                await self.computer_status(channel, record, int(record['tail']['stamp'][3] / 1e9))
+                await self.computer_status(channel, record, int(record['tail']['stamp'][3] / 1e9), work)
             elif owner == 'active' and 'computer' not in record:
                 opened = ConversationFile(self.data_home, record['agent'], record['id']).read().get('opened')
-                await self.computer_status(channel, record, int(opened or record['used']))
+                await self.computer_status(channel, record, int(opened or record['used']), work)
             return
         since = record.get('shown', record.get('used', 0))
-        await self.deliver_page(channel, record, page, since)
+        await self.deliver_page(channel, record, page, since, work=work)
 
-    async def deliver_page(self, channel, record, page, since=None, header=None):
+    async def deliver_page(self, channel, record, page, since=None, header=None, work=''):
         opening = header is not None
         if opening and record['agent'] == 'claude':
             await self.claude_questions(record, launches(self.data_home / 'conversations'), page)
@@ -3057,7 +3069,7 @@ class Bot:
             # status. A failed header or status must not strand older rows.
             copies.extend([header, dict(content=self.computer_words(int(changed)), activity=int(changed))])
         else:
-            await self.computer_status(channel, record, int(changed))
+            await self.computer_status(channel, record, int(changed), work)
         seen = record.setdefault('mirrored', [])
         known = {key[0] for key in seen + record.get('checkpoint', [])}
         notified = record.setdefault('notified', [])

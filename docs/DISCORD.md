@@ -269,9 +269,10 @@ the channel lists what still runs:
 
 There is one note at most. It moves instead of repeating, and the *Working* message shows
 the same during a reply. The note appears after the first reply in a phone-only
-conversation or when a session is joined. It goes away when CX leaves the session, because
-nobody reports the tasks then. If you stop a task of an open Claude Code session on the
-computer, the note changes with the next reply.
+conversation or when a session is joined. It goes away when CX leaves the session. While the
+channel only follows an open Claude Code session, the message **Open on your computer** lists
+the tasks. Codex reports them only to a session that is joined. If you stop a task of an open
+Claude Code session on the computer, the list changes with the next reply.
 Terminals that you opened before the update to 2.6.3 show no background work.
 
 <a id="timers"></a>

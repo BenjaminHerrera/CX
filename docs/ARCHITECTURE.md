@@ -491,7 +491,8 @@ the conversation. The bot tries again later.
 | Codex, both | `thread/backgroundTerminals/list`, child threads | `thread/tokenUsage/updated` | `account/rateLimits/read` and `updated` |
 
 The hooks keep the tasks of the last Stop event in their private file, so a bot that joins
-later knows them, too. For the limits of a joined Claude session, the bot sends the control
+later knows them, too. A bot that only follows the terminal shows them in its status message.
+For the limits of a joined Claude session, the bot sends the control
 request `get_usage` to a second Claude process in the same container. That process loads no
 conversation, settings, hooks or MCP servers, calls no model and ends right away. Like
 every start of Claude Code, it can update `.claude.json` in the account's profile. Codex

@@ -54,6 +54,23 @@ def claude_display(home, item):
         return
 
 
+def reported_work(value):
+    """Background tasks as (ID, name, start), and the number of scheduled prompts, as the hooks last reported them."""
+    value = value if isinstance(value, dict) else {}
+    tasks = [tuple(task) for task in value.get('background') or [] if isinstance(task, list) and len(task) == 3
+             and isinstance(task[0], str) and isinstance(task[1], str) and isinstance(task[2], (int, float))]
+    return tasks, value['scheduled'] if isinstance(value.get('scheduled'), int) else 0
+
+
+def claude_work(home, found, record):
+    """What an open Claude Code session left running after its last reply. Its hooks keep that, also if nobody has joined."""
+    for item in found:
+        if item['running'] and item['agent'] == 'claude' and item['project'] == record['project'] and claude_display(home, item) == record['id']:
+            with contextlib.suppress(OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+                return reported_work(plugin.read_state(home / 'conversations' / f"questions-{item['pid']}-{item['started']}").get('work'))
+    return [], 0
+
+
 async def displays(running, home):
     marked = [item for item in running if item.get('join')]
     current = await asyncio.gather(*(asyncio.to_thread(displayed, container_name(item)) if item['agent'] == 'codex'
@@ -393,10 +410,8 @@ class OpenClaude(Joined, ClaudeDriver):
         """What the hooks last reported. A terminal of an older version reports nothing."""
         if not isinstance(value, dict):
             return
-        tasks = [task for task in value.get('background') or [] if isinstance(task, list) and len(task) == 3
-                 and isinstance(task[0], str) and isinstance(task[1], str) and isinstance(task[2], (int, float))]
+        tasks, self.scheduled = reported_work(value)
         self.running, self.began = [(key, name) for key, name, _ in tasks], {key: since for key, _, since in tasks}
-        self.scheduled = value['scheduled'] if isinstance(value.get('scheduled'), int) else 0
         self.window = value['window'] if isinstance(value.get('window'), int) else self.window
         if self.context:
             self.context = self.context[0], self.window
