@@ -86,6 +86,7 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
     // Preserve a verified stopped outcome across repeated same-instance boots.
     state.serviceRestart={boot,previousStatus:prior};
     state.status=terminal(prior)?prior:'needs-recovery';
+    state.saves=(state.saves||0)+1;  // See save() in cx-workflow.
     persist(path.join(root,'state.json'),state);publish(state);
   }
   let child=null;
@@ -132,6 +133,7 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
           if(saved.status==='paused'&&!saved.cancelRequested)saved.requestedControl='pause';
           saved.status='needs-recovery';saved.error='Workflow consumer exited unexpectedly ('+reason+')';
           saved.consumer=null;delete saved.consumerIdentity;saved.updated=new Date().toISOString();
+          saved.saves=(saved.saves||0)+1;
           persist(file,saved);
           fs.appendFileSync(path.join(root,'events.jsonl'),JSON.stringify({at:saved.updated,kind:'consumer-exited',pid:current.pid,code,signal})+'\n',{mode:0o600});
           publish(saved);

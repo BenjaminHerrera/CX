@@ -808,7 +808,8 @@ def cancel_removed(root, row):
         github['intent'] = None
         github['writes'] = [w for w in github.get('writes', []) if w not in confirmation['uncertainWrites']]
         state.update(status='cancelled', consumer=None, watcher=None, active=None, error=None,
-                     cancelRequested=True, requestedControl='cancel', updated=at, containerGone=confirmation)
+                     cancelRequested=True, requestedControl='cancel', updated=at, containerGone=confirmation,
+                     saves=(state.get('saves') or 0)+1)  # See save() in cx-workflow.
         state.pop('consumerIdentity', None)
         if state.get('preset'):
             report = state.setdefault('issueReport', {})
