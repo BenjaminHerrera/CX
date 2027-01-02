@@ -7448,6 +7448,11 @@ else:
         items.clear()
         await poll()
         self.assertEqual(bot.store.state['old_workflows'], dict(projects=[str(self.project)], ids=[]))
+        # Another folder of the same repository lists the same workflows, and is new.
+        self.config['projects'].insert(0, dict(name='second', path=str(self.home)))
+        issue(7, 'completed')
+        await poll()
+        self.assertEqual(told(channel, 7), [False])
         # A project that was away for a while starts anew.
         self.config['projects'] = []
         await poll()

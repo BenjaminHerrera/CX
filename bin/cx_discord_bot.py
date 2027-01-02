@@ -4851,8 +4851,8 @@ class Bot:
         looked_after, saved = await asyncio.to_thread(self.supervised), await asyncio.to_thread(self.saved_answers)
         cards, old = self.store.state['workflows'], self.store.state['old_workflows']
         # A short issue can start and end between two looks. What ended before the first look at its project is no news.
-        old['ids'] += [item['id'] for item in items if item.get('state') in ENDED and item['id'] not in cards and item['id'] not in old['ids']
-                       and (item['path'] not in old['projects'] or not recent(item.get('updated')))]
+        fresh = {item['id'] for item in items if item['path'] in old['projects'] and recent(item.get('updated') or '')}  # Two projects can list the same one.
+        old['ids'] += [item['id'] for item in items if item.get('state') in ENDED and item['id'] not in cards and item['id'] not in old['ids'] and item['id'] not in fresh]
         old['projects'] = [path for path in paths if path in read or path in old['projects']]
         if len(read) == len(paths):
             listed = {item['id'] for item in items}
