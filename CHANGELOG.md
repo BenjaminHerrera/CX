@@ -2,20 +2,58 @@
 
 # 📜 Changelog
 
-<a id="unreleased"></a>
+<a id="2121"></a>
 
-## Unreleased
+## 🔄 2.12.1 — 2027-01-01
+
+A bug fix release. It solves all open issues, and everything that was still open in the list of small points ([#60](https://github.com/BenjaminHerrera/CX/issues/60)).
 
 ### 🐛 Fixed
 
-- **A queue stands below its conversation in Sessions.** If an assistant handed a queue over, its workflows stood at the top level, and the
-  conversation had no **+** or **-**. This also works for queues that exist already. A queue with several issues keeps its one row there.
+**Sessions**
+
+- **A queue stands below its conversation.** If an assistant handed a queue over, its workflows stood at the top level, and the conversation
+  had no **+** or **-**. This also works for queues that exist already. A queue with several issues keeps its one row there.
   See [Follow Workflows](docs/SESSIONS.md#follow-workflows). ([#215](https://github.com/BenjaminHerrera/CX/issues/215))
-- **Deleting a conversation also deletes the queues that it handed over,** as the tree shows them. CX lists them first and asks, as before.
-  The supervisor then no longer looks for a deleted queue. ([#215](https://github.com/BenjaminHerrera/CX/issues/215))
+- **Deleting a conversation also deletes the queues that it handed over,** as the tree shows them. CX lists them first and asks, as before. ([#215](https://github.com/BenjaminHerrera/CX/issues/215))
+- **The leftover of a killed workflow no longer blocks your conversations.** CX could refuse for ever to delete or open newer ones. ([#217](https://github.com/BenjaminHerrera/CX/issues/217))
+- **n** starts a new conversation while the list still loads. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+
+**Queues and Issue Workflows**
+
+- **A renamed column of your board stays chosen.** With `--board-status`, a queue took no more cards from it and said nothing. If a chosen
+  column is gone, CX tells you. You can also choose other columns while the queue runs. See [A Board](docs/WORKFLOWS.md#keep-a-queue-moving). ([#214](https://github.com/BenjaminHerrera/CX/issues/214))
+- **A new brief reaches the worker sooner.** If the work has to change, a worker starts at once. Before, CX reviewed the old commit completely
+  first. See [Brief Revisions](docs/WORKFLOWS-REFERENCE.md#brief-revisions). ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+- **Workers no longer run all the checks that CX runs anyway.** They test what they change. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+- **The planner asks less.** It writes into the plan what it can decide itself. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+- **After the container of a workflow was deleted, CX names a command that works.** ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+- After an interruption, Codex no longer waits for an assistant that has ended, and a new brief no longer shortens the protection of an
+  interrupted start. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+- A conversation does not get the same notice twice, and two workflows that stop at the same moment wait for each other. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+- An issue that waits shows the limits that it will get, and CX looks at a board sooner after a failed read. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+- **Checks that do not run on drafts no longer stop an issue,** also if GitHub requires them. CX marks the draft ready and waits for them before
+  the merge. See [Requirements](docs/WORKFLOWS.md#github-requirements). ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+- **CX sees checks that start only when a pull request is ready** before it merges. If one starts even later, CX waits for it before it closes
+  the issue, and you can finish the issue if it failed. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+- **A workflow that is switched off in the Actions tab holds nothing up.** ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+- CX learns the names of your jobs again if a workflow that they call has changed. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+
+**Discord and Devices**
+
+- **A message no longer waits because of spaces** that are left in the input of an open Claude Code terminal. On a slow terminal, it waits
+  until your typed text is on the screen. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+- **A short issue gets its *Finished* message,** also if it ends within a minute. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+- **Discord shows the background tasks** of an open Claude Code session that it only follows. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+- `/model` opens fewer menus in an open Claude Code terminal, so it leaves fewer lines there. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+- A conversation that you start while a workflow starts a worker opens right away if its file shows that it began in another folder. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+- Conversations of cleaned-up workflows are recognized in compressed Codex files, too. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+- The failure of an automatic update no longer appears in the channel where you asked for an update. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+- `cx --doctor` names what your own text for Codex misses, and where it belongs. `cx update` tells you when to look. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
 
 ### 🔧 For Developers
 
+- Several tests no longer depend on the speed of the computer. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
 - The outdated page `docs/CX25-VALIDATION.md` is gone. ([#212](https://github.com/BenjaminHerrera/CX/issues/212))
 
 <a id="2120"></a>
