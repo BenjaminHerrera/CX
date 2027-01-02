@@ -7443,67 +7443,112 @@ else:
         self.assertEqual(buttons(), [[], []])
         self.assertEqual(sum(p['prompt'] != '' and 'queue has ended' in p['prompt'] for p in self.lines('prompts')), 0)  # Nothing goes to the assistant.
 
+    def ended(self, number, state='completed', started=0, lasted=0, **more):
+        """A workflow as the list shows it. started: seconds ago. Its last change was so many seconds later."""
+        identity = str(uuid.uuid4())
+        at = module.datetime.datetime.fromtimestamp(time.time() - started + lasted, module.datetime.timezone.utc)
+        return dict(dict(id=identity, shortId=identity[:8], task=f'issue-{number}', state=state, running=state == 'running', worker='-', elapsedSeconds=lasted,
+                         pr=None, nextCommand=None, updated=at.isoformat()), **more)
+
+    def change(self, item, **more):
+        """A later change, such as a cleanup, moves the last change and the duration, never the start."""
+        began = module.moment(item['updated']) - item['elapsedSeconds']
+        lasted = int(time.time() - began) + 1
+        item.update(elapsedSeconds=lasted, updated=module.datetime.datetime.fromtimestamp(began + lasted, module.datetime.timezone.utc).isoformat(), **more)
+
+    async def look(self, bot, items, looks=2):
+        (self.home / 'workflows.json').write_text(json.dumps(items))
+        for _ in range(looks):
+            await bot.poll_workflows()
+
+    def about(self, bot, number, words='Finished'):
+        """The messages about an issue with the workflows, without its card."""
+        return [m for m in self.discord.messages.get(bot.store.state.get('board'), []) if f'Issue \\#{number}:** {words}' in m['content']]
+
     async def test_an_issue_that_ends_between_two_looks_is_told_once(self):
-        queue = str(uuid.uuid4())
-        now = lambda ago=0: time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - ago))
-        items = []
-
-        def issue(number, state, updated=None, **more):
-            identity = str(uuid.uuid4())
-            items.append(dict(dict(id=identity, shortId=identity[:8], task=f'issue-{number}', batch=queue, state=state, running=state == 'running', worker='-', elapsedSeconds=20,
-                                   pr=None, nextCommand=None, updated=updated or now()), **more))
-            return items[-1]
-
-        async def poll():
-            (self.home / 'workflows.json').write_text(json.dumps(items))
-            await bot.poll_workflows()
-            await bot.poll_workflows()
-        told = lambda place, number: [bool(m['flags'] & module.SILENT) for m in self.discord.messages.get(place, []) if f'Issue \\#{number}:** Finished' in m['content']]
-        issue(1, 'completed')
-        waits = issue(2, 'ready')
+        queue, items = str(uuid.uuid4()), [self.ended(1)]
         bot = await self.begin()
         channel = await self.talk(bot)
         await self.quiet(bot, channel)
-        await poll()
+        await self.look(bot, items)
         self.assertEqual(bot.store.state['workflows'], {})  # A new bot does not report what was over before.
         record = dict(id=queue, active=False, project=str(self.project), session='claude:' + bot.store.state['channels'][channel]['id'])
         module.supervisor.Store(self.data).write(f'{queue}.json', record)
-        issue(3, 'completed')  # It took less than a minute, and its queue has ended with it.
-        waits.update(state='completed')
-        await poll()
+        items.append(self.ended(3, batch=queue))  # It took less than a minute, and its queue has ended with it.
+        await self.look(bot, items)
         board = bot.store.state['board']
-        self.assertEqual([told(place, number) for number in (1, 2, 3) for place in (channel, board)], [[], [], [False], [True], [False], [True]])
-        self.assertEqual(len([m for m in self.discord.messages[board] if m.get('embeds')]), 2)
-        # Also while the bot was off, but not what ended long ago, even if it changes later.
+        told = lambda place, number: [bool(m['flags'] & module.SILENT) for m in self.discord.messages.get(place, []) if f'Issue \\#{number}:** Finished' in m['content']]
+        self.assertEqual([told(place, number) for number in (1, 3) for place in (channel, board)], [[], [], [False], [True]])
+        self.assertEqual(len([m for m in self.discord.messages[board] if m.get('embeds')]), 1)
+        # Also while the bot was off.
         await self.end(bot)
-        issue(4, 'completed')
-        old = issue(5, 'completed', now(5 * 86400))
+        items.append(self.ended(4))
         bot = await self.begin()
-        await poll()
-        old.update(updated=now())
-        await poll()
-        self.assertEqual([told(channel, number) for number in range(1, 6)], [[], [False], [False], [False], []])
-        # A deletion takes the card away. A list from before it is no reason for a new one.
-        gone = items[2]['id']
-        (bot.store.root / ('deleted-workflow-' + gone)).touch(mode=0o600)
+        await self.look(bot, items)
+        self.assertEqual([len(self.about(bot, number)) for number in (1, 3, 4)], [0, 1, 1])
+        # Nobody needs to hear after a week what ended at its beginning.
+        bot.store.state['looks'][str(self.project)] -= 7*86400
+        await self.look(bot, [self.ended(5, started=4*86400), self.ended(8, started=2*86400)])
+        self.assertEqual([len(self.about(bot, number)) for number in (5, 8)], [0, 1])
+        # A deletion takes the card away. A list that still names the workflow is no reason for a new one, also if the deletion changed it.
+        gone = items[1]
+        (bot.store.root / ('deleted-workflow-' + gone['id'])).touch(mode=0o600)
         await bot.removed_items()
-        await poll()
-        self.assertNotIn(gone, bot.store.state['workflows'])
-        items.clear()
-        await poll()
-        self.assertEqual(bot.store.state['old_workflows'], dict(projects=[str(self.project)], ids=[]))
+        self.change(gone)
+        await self.look(bot, items)
+        self.assertNotIn(gone['id'], bot.store.state['workflows'])
         # Another folder of the same repository lists the same workflows, and is new.
         self.config['projects'].insert(0, dict(name='second', path=str(self.home)))
-        issue(7, 'completed')
-        await poll()
-        self.assertEqual(told(channel, 7), [False])
+        items.append(self.ended(7))
+        await self.look(bot, items)
+        self.assertEqual(len(self.about(bot, 7)), 1)
         # A project that was away for a while starts anew.
         self.config['projects'] = []
-        await poll()
-        issue(6, 'completed')
+        await self.look(bot, items)
+        self.assertEqual(bot.store.state['looks'], {})
+        items.append(self.ended(6))
         self.config['projects'] = [dict(name='demo', path=str(self.project))]
-        await poll()
-        self.assertEqual(told(channel, 6) + told(board, 6), [])
+        await self.look(bot, items)
+        self.assertEqual(self.about(bot, 6), [])
+
+    async def test_an_incomplete_list_never_brings_back_old_workflows(self):
+        """The list is empty without an error if the store is not mounted, and another store can answer for the same folder."""
+        items = [self.ended(number, started=86400, lasted=600) for number in range(1, 13)]
+        other = [self.ended(number, started=7200, lasted=60) for number in range(21, 33)]
+        bot = await self.begin()
+        for shown in (items, [], items, other, items + other):
+            await self.look(bot, shown, 1)
+        for item in items + other:
+            self.change(item)
+        await self.look(bot, items + other)
+        self.assertEqual(bot.store.state['workflows'], {})
+        self.assertFalse(bot.store.state.get('board'))
+        # A project without an answer keeps the time of its last look. Nothing else is remembered, so nothing grows.
+        seen, real = dict(bot.store.state['looks']), bot.run
+
+        async def fail(*arguments, **options):
+            return (1, '', 'no folder') if arguments[:2] == ('workflows', 'list') else await real(*arguments, **options)
+        with mock.patch.object(bot, 'run', fail):
+            await self.look(bot, items)
+        self.assertEqual(bot.store.state['looks'], seen)
+        self.assertEqual(list(seen), [str(self.project)])
+        # The clock was wrong for a moment.
+        with mock.patch.object(module.time, 'time', return_value=1000.0):
+            await self.look(bot, items, 1)
+        self.assertEqual(bot.store.state['looks'], seen)
+
+    async def test_an_old_workflow_that_somebody_ends_is_no_news(self):
+        items = [self.ended(number, 'paused', started=30*86400, lasted=600) for number in range(1, 4)]
+        bot = await self.begin()
+        await self.look(bot, items)
+        new = self.ended(4, 'paused')
+        await self.look(bot, [*items, new])
+        for item, state in zip([*items, new], ('cancelled', 'failed', 'completed', 'cancelled')):
+            self.change(item, state=state)
+        fast = self.ended(5, 'cancelled')  # Started and cancelled, or deleted, within one look.
+        await self.look(bot, [*items, new, fast])
+        self.assertEqual(bot.store.state['workflows'], {})
+        self.assertFalse(bot.store.state.get('board'))
 
     async def test_a_stopped_queue_leaves_its_questions_to_the_card(self):
         bot = await self.begin()

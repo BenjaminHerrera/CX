@@ -526,10 +526,15 @@ def read_terminal_rows(stream, agent, identity, start, end, stamp, append, floor
                 stamp=stamp, offset=offset, questions=questions, resolved=resolved, reset=reset, tokens=tokens)
 
 
+def moment(value):
+    """Seconds since 1970, or 0 for a time that cannot be read."""
+    with contextlib.suppress(TypeError, ValueError, AttributeError, OverflowError):
+        return datetime.datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
+    return 0
+
+
 def recent(value, days=3):
-    with contextlib.suppress(TypeError, ValueError):
-        return time.time() - datetime.datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp() < days * 86400
-    return False
+    return time.time() - moment(value) < days * 86400
 
 
 def shown_files(question, secrets):
@@ -600,7 +605,7 @@ class Store:
         self.state.setdefault('channels', {})
         self.state.setdefault('threads', {})
         self.state.setdefault('workflows', {})
-        self.state.setdefault('old_workflows', dict(projects=[], ids=[]))  # Ended without a card: the projects that the bot has looked at, and what is no news there.
+        self.state.setdefault('looks', {})  # Project: when the bot last got its workflows
         self.state.setdefault('timers', {})  # 'CLI:conversation': timers. They outlive the channel.
 
     def load(self, name):
@@ -4224,7 +4229,6 @@ class Bot:
                         if card and card.get('message'):
                             await self.delete_receipt_target(f"/channels/{card['channel']}/messages/{card['message']}")
                         cards.pop(identity, None)
-                        self.store.state['old_workflows']['ids'].append(identity)  # A list from before the deletion can still name it.
                         self.store.save()
                     elif kind in AGENTS:
                         if (kind, identity) in keys:
@@ -4838,36 +4842,40 @@ class Bot:
 
     async def poll_workflows(self):
         """One card per workflow. It is edited in place and notifies at the end."""
-        items, paths, read = [], [project['path'] for project in self.projects()], []
+        items, paths, looks = [], [project['path'] for project in self.projects()], self.store.state['looks']
+        now = {path: looks[path] for path in paths if path in looks}
         for path in paths:
+            began = time.time()
             code, output, _ = await self.run('workflows', 'list', path, '--json', timeout=60)
             if not code:
                 with contextlib.suppress(ValueError):
                     value = json.loads(output)
                     found = value.get('workflows', []) if isinstance(value, dict) else value
                     items += [dict(item, path=path) for item in found if isinstance(item, dict) and item.get('id')]
-                    read.append(path)
+                    now[path] = max(began, looks.get(path, 0))  # A clock that was set back must not make old ones new.
         self.workflows = items
         looked_after, saved = await asyncio.to_thread(self.supervised), await asyncio.to_thread(self.saved_answers)
-        cards, old = self.store.state['workflows'], self.store.state['old_workflows']
-        # A short issue can start and end between two looks. What ended before the first look at its project is no news.
-        fresh = {item['id'] for item in items if item['path'] in old['projects'] and recent(item.get('updated') or '')}  # Two projects can list the same one.
-        old['ids'] += [item['id'] for item in items if item.get('state') in ENDED and item['id'] not in cards and item['id'] not in old['ids'] and item['id'] not in fresh]
-        old['projects'] = [path for path in paths if path in read or path in old['projects']]
-        if len(read) == len(paths):
-            listed = {item['id'] for item in items}
-            old['ids'] = [identity for identity in old['ids'] if identity in listed]
+        cards = self.store.state['workflows']
+        for item in items:
+            # A short issue can start and end between two looks, so no look has seen it at work. Every other one without a card is
+            # old: from before the first look or from another store. Its last change can be new, for example after a cleanup or a
+            # deletion, but never its start.
+            if (item['id'] not in cards and item.get('state') in ('completed', 'failed') and recent(item.get('updated')) and item['path'] in looks
+                    and isinstance(item.get('elapsedSeconds'), int) and moment(item['updated']) - item['elapsedSeconds'] >= looks[item['path']]):
+                cards[item['id']] = dict(channel=None, message=None)
+        self.store.state['looks'] = now
+        self.store.save()  # Decided once, before the first message.
         for item in items:
             queue = looked_after.get(item['id']) or looked_after.get(item.get('batch')) or {}
             finished = item.get('state') in ENDED
             item['supervised'] = bool(queue.get('active'))
-            item['asker'] = queue.get('session') if item['supervised'] or finished else None  # The last issue can end together with its queue.
+            item['asker'] = queue.get('session') if item['supervised'] or item.get('state') in ENDED else None  # The last issue can end together with its queue.
             item['waitsFor'] = saved.get((item['id'], (item.get('question') or {}).get('id')))
             card = cards.get(item['id'])
             if card is None:
                 # An old question that nobody answered is no news after an update.
-                news = item['id'] not in old['ids'] if finished else item.get('question') and recent(item.get('updated'))
-                if not news and not item.get('running') and item.get('state') != 'interrupted' and not item.get('nextCommand'):
+                if (not item.get('running') and item.get('state') != 'interrupted' and not item.get('nextCommand')
+                        and not (item.get('question') and recent(item.get('updated')))):
                     continue
                 card = cards[item['id']] = dict(channel=None, message=None)
             if card.get('ended') and not item.get('running'):
