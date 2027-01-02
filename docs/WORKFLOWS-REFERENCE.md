@@ -461,8 +461,10 @@ tests and quote a short message as evidence.
 Keep logs private. Redaction cannot recognize every secret. A timeout or
 launch failure still stops the run, with diagnostics saved for inspection.
 
-A worker can run `cx-workflow checks` in the worktree to run the same tests.
-This prints names and exit codes, and records nothing.
+CX tells each worker to run only the tests that belong to its change, because CX runs all
+checks itself on the commit afterwards. Only these results count. A worker can run
+`cx-workflow checks NAME` in the worktree to repeat one check as CX runs it, or
+`cx-workflow checks` for all of them. This prints names and exit codes, and records nothing.
 
 <a id="limits"></a>
 <a id="limits-and-defaults"></a>

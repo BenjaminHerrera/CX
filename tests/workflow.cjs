@@ -193,13 +193,16 @@ await test('worker checks share runtime environment without evidence and require
  const probe="const env=process.env;if(env.TMPDIR!==process.argv[1]||env.GITHUB_TOKEN||Object.keys(env).some(k=>k.startsWith('CX_')))process.exit(3);console.log('private output')";
  state.brief={...baseBrief,checks:[{name:'failed',argv:[process.execPath,'-e',"console.error('x'.repeat(3000)+' failure fixture-only password=hidden');process.exitCode=7"]},{name:'environment',argv:[process.execPath,'-e',probe,state.tmpdir]}]};
  const before=JSON.stringify(state);fs.writeFileSync(file,before);
- const checks=cwd=>spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'checks'],{cwd,env:{...process.env,CX_WORKFLOW_ID:state.id,GITHUB_TOKEN:'fixture-only'},encoding:'utf8'});
+ const checks=(cwd,...names)=>spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'checks',...names],{cwd,env:{...process.env,CX_WORKFLOW_ID:state.id,GITHUB_TOKEN:'fixture-only'},encoding:'utf8'});
  assert.match(checks(repo).stderr,/current workflow worktree/);
  const result=checks(state.worktree);assert.equal(result.status,1);assert.equal(result.stdout,'"failed" exit 7\n"environment" exit 0\n',result.stderr);
  assert(result.stderr.length<1100);assert.match(result.stderr,/failure \[REDACTED\] password=\[REDACTED\]/);
  assert.doesNotMatch(result.stderr,/private output|hidden|fixture-only/);
+ // One of them, by its name
+ const one=checks(state.worktree,'environment');assert.equal(one.stdout,'"environment" exit 0\n',one.stderr);
+ assert.match(checks(state.worktree,'environment','missing').stderr,/no check with the name missing\. It has: failed, environment/);
  assert.equal(fs.readFileSync(file,'utf8'),before);assert.deepEqual(fs.readdirSync(dir).sort(),['state.json','worktree']);
- assert.match(workflow.prompt(state,'implementer',{}),/cx-workflow checks/);
+ assert.match(workflow.prompt(state,'implementer',{}),/cx-workflow checks NAME/);
 });
 await test('worker checks apply the brief runtime limit',()=>{
  const state=fixture(),dir=path.join(storage,state.id);
@@ -425,14 +428,18 @@ for(const platform of ['codex','claude']){
  });
  await test(platform+' tells workers which long checks CX runs itself and when their step ends',async()=>{
   const state=fixture({...baseBrief,platform,checks:[{name:'web',argv:['true']},{name:'quick',argv:['true']}],limits:{actionSeconds:1800}}),context={head};
-  assert.doesNotMatch(workflow.prompt(state,'implementer',context),/Do not run them in full/);
+  // Nobody knows yet how long they take.
+  const first=workflow.prompt(state,'implementer',context);
+  assert.match(first,/CX runs every check of the brief itself on your commit, right after you, and only its own results count\. Do not run them in full as well\. Run the tests that belong to what you change/);
+  assert.doesNotMatch(first+workflow.prompt(fixture({...baseBrief,platform,checks:[]}),'implementer',context),/least of all/);
+  assert.doesNotMatch(workflow.prompt(fixture({...baseBrief,platform,checks:[]}),'implementer',context),/CX runs every check/);
   state.checkTimes={web:460000,quick:2000};
   const worker=workflow.prompt(state,'implementer',context),reviewer=workflow.prompt(state,'reviewer',context);
-  assert.match(worker,/CX runs these checks itself on your commit, right after you: "web" \(8 min\)\. Do not run them in full/);
+  assert.match(worker,/Do not run them in full as well, least of all "web" \(8 min\)\. Run the tests/);
   assert.match(worker,/CX ends this step after 30 minutes/);
   assert.match(reviewer,/CX has run these checks on this commit already.*"web" \(8 min\)/);
   assert.doesNotMatch(worker+reviewer,/"quick" \(/);
-  assert.doesNotMatch(workflow.prompt(state,'coordinator',context)+workflow.prompt(state,'acceptance',context),/Do not run them in full/);
+  assert.doesNotMatch(workflow.prompt(state,'coordinator',context)+workflow.prompt(state,'acceptance',context),/Do not run them in full|CX runs every check/);
  });
  await test(platform+' settles a standstill once, also after an interruption, and only calls something a disagreement that the worker has seen',async()=>{
   const {standstill,standstillQuestion,disagreement}=workflow,tip=git(['-C',repo,'rev-parse','HEAD']);
