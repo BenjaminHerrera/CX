@@ -1819,12 +1819,15 @@ class Alone(Case):
         self.look()
         self.assertEqual(self.queue.open('links'), [])
         # A chosen column that is gone. The owner hears it once, with what to do.
-        world.batch['board']['missing'] = 'The board has no column "Blocking". It has: "Todo", "Blocked"'
+        world.batch['board'].update(missing='The board has no column "Blocking"', has='"Todo", "Blocked"')
+        world.live(True)
+        self.look(1, 5)
+        world.batch['board']['has'] = '"Todo", "Blocked", "QA"'  # Another column is no reason for a second message.
         world.live(True)
         self.look(1, 5)
         text, = self.texts('no column "Blocking"')
         self.assertIn(f'--board-status "NAME,NAME"', text)
-        del world.batch['board']['missing']
+        del world.batch['board']['missing'], world.batch['board']['has']
         world.live(True)
         self.look()
         self.assertEqual(self.queue.open('columns'), [])
@@ -3612,9 +3615,9 @@ class Records(Case):
                     asked.append(json.loads(file.read_text()))
                     if answers is not None:
                         (folder / f'reply-{asked[-1]["reply"]}.json').write_text(json.dumps(answers))
-                    if alive != 'busy':
+                    if alive != 'busy' and not cancelled:
                         file.unlink()
-                return 0, json.dumps(dict(alive=bool(alive))), ''
+                return 0, json.dumps(dict(alive=bool(alive), **(dict(saved='cancelled') if cancelled else {}))), ''
             return 0, '{}', ''
 
         def cx(*arguments):
@@ -3622,7 +3625,7 @@ class Records(Case):
             with mock.patch.object(supervisor, 'runner', return_value=run), mock.patch.object(supervisor, 'ensure'), mock.patch.object(supervisor, 'REPLY', .3), contextlib.redirect_stdout(io.StringIO()) as output:
                 supervisor.main(['supervise', str(self.data), 'cx', BATCH[:8], *(['--project', project] if '--project' not in arguments and anywhere is None else []), *arguments])
             return output.getvalue().strip()
-        anywhere = None
+        anywhere, cancelled = None, False
         asked = []
         self.assertEqual(cx('--skip-check', '81=needs', '--check-for=9:unit=a = b', '--from-session'), 'The checks are changed. #81 uses them from now on, and goes on. #9 uses them at its start.')
         self.assertEqual(asked[0]['checks'], ['--check-for=9:unit=a = b', '--skip-check=81=needs'])
@@ -3663,9 +3666,15 @@ class Records(Case):
         answers = None
         with self.assertRaisesRegex(supervisor.Problem, 'older CX version, which cannot change the columns'):
             cx('--board-status', 'Todo')
-        with self.assertRaisesRegex(supervisor.Problem, 'names of columns'):
-            cx('--board-status', ' , ')
-        self.assertEqual(asked, [])
+        for given, reason in ((('--board-status', ' , '), 'names of columns'), (('--board-status', 'Todo', '--stop'), 'without --board-status')):
+            with self.assertRaisesRegex(supervisor.Problem, reason):
+                cx(*given)
+            self.assertEqual(asked, [])
+        cancelled = True
+        with self.assertRaisesRegex(supervisor.Problem, 'This queue was cancelled'):
+            cx('--board-status', 'Todo')
+        self.assertEqual(list(folder.iterdir()), [])
+        cancelled = False
         # A number of rounds that somebody set once counts more than a tier. Nobody noticed that before.
         answers = dict(fixedRounds=dict(issues=[], rounds=25), **{'9': dict(ok=True, when='from its next step on', fixed=25)})
         self.assertEqual(cx('--limits', 'marathon'), f'CX has given the queue {BATCH[:8]} Marathon limits. #9 uses them from its next step on.\nThe limit of 25 correction rounds stays, '
@@ -3717,7 +3726,7 @@ class Records(Case):
         real, sent = supervisor.request, []
 
         def request(run_, record, value):
-            sent.append({key: item for key, item in value.items() if key != 'reply'})
+            sent.append({key: item for key, item in value.items() if key not in ('reply', 'until')})
             path = real(run_, record, value)
             if 'reply' in value:
                 (folder / f'reply-{value["reply"]}.json').write_text(json.dumps(answers))
@@ -3728,6 +3737,10 @@ class Records(Case):
             answers = {'82': dict(ok=True, when='at its start')}
             self.assertIn('takes #82', cx('--add', '82', '--check-for', '82:unit=x', '--skip-check', '82=slow'))
             self.assertEqual(sent, [dict(checks=['--check-for=82:unit=x', '--skip-check=82=slow']), dict(issues=[82])])
+            sent.clear()
+            answers = dict(ok=True, columns=['Todo'])
+            self.assertIn('takes cards from "Todo"', cx('--add', '83', '--board-status', 'Todo'))
+            self.assertEqual(sent, [dict(columns=['Todo']), dict(issues=[83])])
             sent.clear()
             answers = {'82': dict(ok=False, error='It has no check with the name x')}
             with self.assertRaisesRegex(supervisor.Problem, 'Not changed'):  # Then nothing is added.

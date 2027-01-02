@@ -1628,7 +1628,7 @@ def batch_snapshot(store, identity, isolated=None):
         if batch['board'].get('linkError'):
             snapshot['board']['linkError'] = display_text(batch['board']['linkError'], 240)
         if batch['board'].get('missing'):
-            snapshot['board']['missing'] = display_text(batch['board']['missing'], 1000)
+            snapshot['board'].update(missing=display_text(batch['board']['missing'], 1000), has=display_text(batch['board'].get('has') or '', 1500))
         if isinstance(others, dict) and others:
             snapshot['board']['others'] = {display_text(name, 200): numbers[:50] for name, numbers in list(others.items())[:20]}
     if isinstance(batch.get('outage'), dict):

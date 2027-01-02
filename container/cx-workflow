@@ -4496,7 +4496,13 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
       if (request?.move && request.move === batch.engine) { batch.moving = true; note('moves', {}); }
       const columns = (Array.isArray(request?.columns) ? request.columns : []).filter(name => typeof name === 'string' && name.trim()).slice(0,50);
       if (columns.length) {  // The look at the board answers, because only the board knows its columns.
-        if (batch.board) { batch.board.wanted = {columns, reply:request.reply}; next = 0; }
+        if (batch.board) {
+          columnsLater();  // For an earlier choice that this one replaces
+          batch.board.wanted = {columns, ...(nativeSpawn.UUID.test(request.reply || '') && Number.isFinite(request.until) && {reply:request.reply, until:request.until * 1000})};
+          next = 0;
+          // GitHub can hang, and other work can come first. Whoever chose the columns does not wait that long.
+          if (waiting()) setTimeout(() => { if (!closed) columnsLater(); }, Math.max(0, Math.min(10000, batch.board.wanted.until - 4000 - now()))).unref();
+        }
         else if (nativeSpawn.UUID.test(request.reply || '')) atomic(path.join(dir,'reply-'+request.reply+'.json'), {error:'This queue has no board'});
       }
       if (batch.board && Array.isArray(request?.without)) {
@@ -4676,29 +4682,31 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
     }
   };
   const settling = () => Object.values(batch.board?.links || {}).some(link => link.at && !link.done && now() - link.at < 120000);
+  // Whoever chose the columns waits for the answer until the given time. Afterwards, nobody reads it.
+  const waiting = () => !!batch.board?.wanted?.reply && now() < batch.board.wanted.until - 2000;
   const replyColumns = value => {
-    const {reply} = batch.board.wanted;
+    if (waiting()) atomic(path.join(dir,'reply-'+batch.board.wanted.reply+'.json'), value);
     delete batch.board.wanted.reply;
-    if (nativeSpawn.UUID.test(reply || '')) atomic(path.join(dir,'reply-'+reply+'.json'), value);
+    delete batch.board.wanted.until;
   };
-  // Whoever chose the columns does not wait for a board that cannot be read now.
+  // The board cannot be read now, or it takes too long.
   const columnsLater = () => { if (batch.board?.wanted?.reply) { replyColumns({ok:true, later:true}); saveBatch(batch); } };
   // Which columns count, and what they are called now.
   const readColumns = board => {
     const before = JSON.stringify(batch.board), {wanted, missing:known} = batch.board;
     if (wanted) {
-      const {missing, ...choice} = boards.chosen(board, wanted.columns);
+      const {missing, has, ...choice} = boards.chosen(board, wanted.columns);
       // A mistake changes nothing. If nobody waits for the answer any more, the message about the missing column tells it.
-      if (!missing || !wanted.reply) { Object.assign(batch.board, choice); note('columns-chosen', {columns:choice.columns}); }
-      replyColumns(missing ? {error:missing} : {ok:true, columns:choice.columns});
+      if (!missing || !waiting()) { Object.assign(batch.board, choice); note('columns-chosen', {columns:choice.columns}); }
+      replyColumns(missing ? {error:missing + '. It has: ' + has} : {ok:true, columns:choice.columns});
       delete batch.board.wanted;
     }
     if (batch.board.columns) {
-      const {missing, ...choice} = boards.chosen(board, batch.board.columns, batch.board.ids), old = batch.board.columns;
+      const {missing, has, ...choice} = boards.chosen(board, batch.board.columns, batch.board.ids), old = batch.board.columns;
       if (!missing && JSON.stringify(old) !== JSON.stringify(choice.columns)) note('columns-renamed', {before:old, columns:choice.columns});
       Object.assign(batch.board, choice);
-      if (missing) batch.board.missing = missing; else delete batch.board.missing;
-      if (missing && missing !== known) note('columns-missing', {reason:missing});
+      if (missing) Object.assign(batch.board, {missing, has}); else { delete batch.board.missing; delete batch.board.has; }
+      if (missing && missing !== known) note('columns-missing', {reason:missing + '. It has: ' + has});
     }
     const {taken, left} = boards.overview(board, batch.board.columns);
     Object.assign(batch.board, {taken, left});
