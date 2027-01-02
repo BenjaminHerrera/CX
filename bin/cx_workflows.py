@@ -521,20 +521,29 @@ def absent(result, name):
         r'(?:Error(?: response from daemon)?: )?No such (?:object|container): '+name, result.stderr.strip(), re.I))
 
 
+def may_start(line, wid, began):
+    """Whether this container can belong to a start of the workflow. Batches and sessions do not name their workflows, so each one
+    that was there before the start counts."""
+    created, service, batch, command = line.split('\t', 3)
+    if service:
+        return wid in command
+    return (bool(batch) or '--cx-' in command) and datetime.datetime.strptime(' '.join(created.split()[:3]), '%Y-%m-%d %H:%M:%S %z').timestamp() <= began+1
+
+
 def orphan_end(marker, start):
     """When a start ended whose workflow has no files any more, or None without proof that its container is gone."""
-    wid, session = start['workflowId'], start.get('sessionContainer') or ''
+    wid, session, began = start['workflowId'], start.get('sessionContainer') or '', marker.lstat().st_mtime_ns // 1_000_000_000
     if session:
         if not re.fullmatch(r'cx-\d+-\d+/[a-f0-9]{32}', session):
             return None
         name, instance = session.split('/')
         gone = absent(subprocess.run(['docker', 'inspect', '--format', '{{.State.Running}}', name], capture_output=True, text=True, timeout=3), name)
-    else:  # Only the files said which container it had. Its command names the workflow as well.
+    else:  # Only the files said which container it had.
         instance = wid
-        result = subprocess.run(['docker', 'ps', '--all', '--no-trunc', '--filter', 'label=io.cx.workflow.instance', '--format', '{{.Command}}'],
+        result = subprocess.run(['docker', 'ps', '--all', '--no-trunc', '--format', '{{.CreatedAt}}\t{{.Label "io.cx.workflow.instance"}}\t{{.Label "io.cx.batch.instance"}}\t{{.Command}}'],
                                 capture_output=True, text=True, timeout=3)
-        gone = result.returncode == 0 and wid not in result.stdout
-    stop, began = first_gone(marker, instance) if gone else 0, marker.lstat().st_mtime_ns // 1_000_000_000
+        gone = result.returncode == 0 and not any(may_start(line, wid, began) for line in result.stdout.splitlines())
+    stop = first_gone(marker, instance) if gone else 0
     longest = max(limits[name] for limits in tiers().values() for name in ('actionSeconds', 'reviewSeconds'))+300
     return min(stop, began+longest) if stop > 0 and stop >= began else None
 

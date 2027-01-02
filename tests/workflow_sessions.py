@@ -2547,8 +2547,14 @@ class RemovalTests(unittest.TestCase):
                 return start_end(file, self.env)
         result = lambda code, out='', err='': SimpleNamespace(returncode=code, stdout=out, stderr=err)
         batch = name+'/'+'a'*32
+        # Without a container in the marker: its service names the workflow. A batch or a session does not, so what was there before counts.
+        row = lambda second, service, batch, command: f'1970-01-01 00:{second//60:02}:{second%60:02} +0000 UTC\t{service}\t{batch}\t"tini -- {command}"\n'
+        others = (row(900, 'a'*32, '', 'cx-entrypoint --cx-workflow-service '+A) + row(1100, '', 'b'*32, 'cx-entrypoint --cx-session codex')
+                  + row(900, '', '', 'postgres'))
+        kept_lines = [row(1100, 'a'*32, '', 'cx-entrypoint --cx-workflow-service '+owner), row(900, '', 'b'*32, 'cx-entrypoint --cx-workflow-control issues'),
+                      row(900, '', '', 'cx-entrypoint --cx-session codex'), 'odd\t\tb\tx\n', 'odd\n']
         for session, gone, kept in [(batch, result(1, err='Error: No such object: '+name), [result(0, 'true'), result(0, 'false'), result(1, err='Cannot connect to the Docker daemon'), OSError()]),
-                                    (None, result(0, 'tini -- cx-entrypoint --cx-workflow-service '+A+'\n'), [result(0, 'tini -- cx-entrypoint --cx-workflow-service '+owner), result(1), OSError()])]:
+                                    (None, result(0, others), [result(0, others+line) for line in kept_lines] + [result(1), OSError()])]:
             with self.subTest(session=session):
                 file = marker(session)
                 # Without proof, CX keeps refusing.
