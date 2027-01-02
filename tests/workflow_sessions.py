@@ -1220,6 +1220,11 @@ class RevisionHostTests(unittest.TestCase):
         self.assertEqual(ready((1, 'pending', {}), (2, 'pending', dict(retryAt=5)), (3, 'pending', dict(dependencies=[1])), (4, 'pending', dict(parked=True)), (5, 'running', {}), wait(6, 1), outside('#8'), supervised=True), [True, True, False, False, False, False, False])
         snapshot = lambda **values: [(rows((1, 'pending', {}), **values), host.batch_snapshot(self.root, C))[1][name] for name in ('places', 'max')]
         self.assertEqual((snapshot(parallel=True, max=5), snapshot(parallel=True, max=5, places=0), snapshot(max=5)), ([None, 5], [0, 5], [None, 1]))
+        # An issue that waits shows the limits that it will get.
+        rows((1, 'pending', {}), (2, 'pending', {}), shared=['--limits=standard', '--limits=marathon', '--limits-for=2=extended', '--limits-for=x', '--project=/p'])
+        self.assertEqual([row['tier'] for row in host.batch_snapshot(self.root, C)['issues']], ['marathon', 'extended'])
+        rows((1, 'pending', {}))
+        self.assertEqual(host.batch_snapshot(self.root, C)['issues'][0]['tier'], 'standard')
 
     def test_restarted_batch_preserves_child_inspection(self):
         root = self.root/'workflows'

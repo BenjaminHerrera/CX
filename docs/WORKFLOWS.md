@@ -348,7 +348,8 @@ cx workflows supervise QUEUE --stop                  # only stop the supervision
 alone what looks parked or taken: columns such as *Backlog*, *On hold*, *Blocked*, *In
 Progress* and *Done*. The start names the columns that it takes and the cards that it leaves.
 `--board-status "Todo,In Progress"` chooses the columns yourself, for example to go on with
-cards of an earlier script.
+cards of an earlier script. If you rename one of them on the board, it stays chosen. If one is gone, CX tells you.
+To choose others for a queue that runs: `cx workflows supervise QUEUE --board-status "Todo,Ready"`.
 
 New cards join within five minutes, or within half an hour if everything was done. CX moves
 its cards to the columns that your board has, such as *In Progress*, *In Review*, *Blocked*
