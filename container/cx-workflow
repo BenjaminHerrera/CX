@@ -7,7 +7,7 @@ const {spawn, spawnSync} = require('node:child_process');
 const {randomUUID, createHash} = require('node:crypto');
 const {createInterface} = require('node:readline');
 process.umask(0o077);
-const {closesIssue,closesOthers,unconfirmedMerge,incomplete,matchesCheck,githubTransport,closureReview,waitFor,pendingRequirements,validateGitHub,createBackend,feedbackText,GitHubError,NoCommitsError,temporary}=require('./cx-workflow-github.cjs');
+const {failedChecks,closesIssue,closesOthers,unconfirmedMerge,incomplete,matchesCheck,githubTransport,closureReview,waitFor,pendingRequirements,validateGitHub,createBackend,feedbackText,GitHubError,NoCommitsError,temporary}=require('./cx-workflow-github.cjs');
 const workflowSessions=require('./cx-workflow-sessions.cjs');
 const parentDelivery=require('./cx-workflow-parent.cjs');
 const nativeSpawn=require('./cx-workflow-native-spawn.cjs');
@@ -2727,12 +2727,15 @@ async function reviewCompletion(state, backend, signal, turn = ask, executeGit =
     earlierReview:state.decisions, checks:checkSummary(state.checks || []), ci:g.snapshot?.checks, issue, brief:state.brief, ledger:findingsFor(p), diff:'git diff ' + base + ' ' + head},signal);
   if (decision.head !== head || git(state.worktree,['rev-parse','HEAD']) !== head) throw Error('Head changed during review');
   state.decisions = redact(decision.summary);
-  if (decision.action === 'approve' && decision.completeIssue === true) await backend.confirmCompletion(state,decision);
+  // If a required check has failed on the merged commit, no assistant closes the issue before the owner has answered.
+  const failed = failedChecks(g.snapshot?.checks), told = g.completion?.failedAt < state.revision;
+  if (decision.action === 'approve' && decision.completeIssue === true && (!failed.length || told)) await backend.confirmCompletion(state,decision);
   else {
-    g.completion = {...g.completion, asked:true};
+    const named = failed.length && !told ? 'Required checks have failed on the merged commit: ' + failed.join(', ') + '. ' : '';
+    g.completion = {...g.completion, asked:true, ...(named && {failedAt:state.revision})};
     state.status = 'blocked';
-    state.onlyOwner = decision.onlyOwner === true;
-    state.error = incomplete(state,state.decisions);
+    state.onlyOwner = decision.onlyOwner === true || !!named;
+    state.error = incomplete(state,named + state.decisions);
   }
   journal(state,'action-complete',{id:state.active.id, head, status:state.status});
   await addStates(state,signal);

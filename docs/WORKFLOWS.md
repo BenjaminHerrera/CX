@@ -153,6 +153,9 @@ GitHub enforces restrictions. CX applies its checks to its own merges.
 - **A workflow that is switched off in the Actions tab** holds nothing up. The
   plan names it. If GitHub requires one of its checks, CX still waits for it.
   Then switch the workflow on, or remove the rule.
+- **A job can start so late that CX has merged already.** A last review then decides
+  whether the issue is complete, and sees what the job did. If a required check has
+  failed on the merged commit, CX asks you before it closes the issue.
 - **Allow merge commits.** CX uses no other merge method for issues.
 - **Required approvals** have to come from another person. CX waits for them.
 - **Merge queues are not supported.** CX stops before merging. Use `--no-merge`
