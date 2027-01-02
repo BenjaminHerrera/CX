@@ -1608,6 +1608,12 @@ def batch_snapshot(store, identity, isolated=None):
     snapshot['stopped'] = batch.get('stopped') is True
     chosen = [option[9:] for option in batch.get('shared') or [] if isinstance(option, str) and option.startswith('--limits=')]
     snapshot['tier'] = chosen[-1] if chosen and chosen[-1] in ('extended', 'marathon') else 'standard'
+    # An issue that has not started yet gets these at its start.
+    own = dict(re.fullmatch(r'#?(\d+)=(standard|extended|marathon)', option[13:]).groups() for option in batch.get('shared') or []
+               if isinstance(option, str) and re.fullmatch(r'--limits-for=#?\d+=(?:standard|extended|marathon)', option))
+    for row in rows:
+        if not row['workflowId']:
+            row['tier'] = own.get(str(row['issue']), snapshot['tier'])
     snapshot['rest'] = display_text(batch['rest'], 40) if isinstance(batch.get('rest'), str) else None
     snapshot['places'] = batch['places'] if type(batch.get('places')) is int else None
     snapshot.update(engine=display_text(batch.get('engine') or '', 16) or None, moving=batch.get('moving') is True, service=display_text(batch.get('service') or '', 80) or None)
@@ -1621,6 +1627,8 @@ def batch_snapshot(store, identity, isolated=None):
                                  left={display_text(name, 60): numbers[:50] for name, numbers in list((batch['board'].get('left') or {}).items())[:20]})
         if batch['board'].get('linkError'):
             snapshot['board']['linkError'] = display_text(batch['board']['linkError'], 240)
+        if batch['board'].get('missing'):
+            snapshot['board']['missing'] = display_text(batch['board']['missing'], 1000)
         if isinstance(others, dict) and others:
             snapshot['board']['others'] = {display_text(name, 200): numbers[:50] for name, numbers in list(others.items())[:20]}
     if isinstance(batch.get('outage'), dict):

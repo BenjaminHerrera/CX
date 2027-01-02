@@ -1190,6 +1190,17 @@ class Tiers(Case):
         self.look(30, 2 * 24 * 3)
         self.assertEqual(self.did(), ['recover'] * 8)
 
+    def test_a_waiting_issue_shows_the_limits_of_its_queue(self):
+        world = self.begin(1, 2, 3)
+        world.pending(2)
+        world.pending(3)
+        self.look()
+        self.assertEqual([item['limits'] for item in self.report()['issues']], ['standard'] * 3)
+        world.batch['shared'] = ['--limits=marathon', '--limits-for=3=extended']
+        world.live(True)
+        self.look()
+        self.assertEqual([item['limits'] for item in self.report()['issues']][1:], ['marathon', 'extended'])
+
 
 class NoSilenceAndNoNoise(Case):
     """Each case once left the owner without a word, or with the same words again and again."""
@@ -1807,6 +1818,16 @@ class Alone(Case):
         world.live(True)
         self.look()
         self.assertEqual(self.queue.open('links'), [])
+        # A chosen column that is gone. The owner hears it once, with what to do.
+        world.batch['board']['missing'] = 'The board has no column "Blocking". It has: "Todo", "Blocked"'
+        world.live(True)
+        self.look(1, 5)
+        text, = self.texts('no column "Blocking"')
+        self.assertIn(f'--board-status "NAME,NAME"', text)
+        del world.batch['board']['missing']
+        world.live(True)
+        self.look()
+        self.assertEqual(self.queue.open('columns'), [])
         world.batch['board'].update(next='2027-01-15T09:00:00Z')
         world.live(True)
         self.look()
@@ -3619,6 +3640,24 @@ class Records(Case):
         self.assertEqual(asked[0]['limits'], dict(tier='marathon', issues={'81': 'extended'}))
         record = self.store.read(f'{BATCH}.json')
         self.assertEqual((record['tier'], record['incidents']), ('marathon', []))
+        # So do the columns of a board. Only a queue that has one can take them.
+        with self.assertRaisesRegex(supervisor.Problem, 'This queue has no board'):
+            cx('--board-status', 'Todo')
+        self.store.write(f'{BATCH}.json', dict(record, board=dict(ref='me/4')))
+        answers = dict(ok=True, columns=['Todo', 'Blocked'])
+        self.assertEqual(cx('--board-status', 'todo, Blocked,'), f'The queue {BATCH[:8]} takes cards from "Todo", "Blocked" from now on.')
+        self.assertEqual(asked[0]['columns'], ['todo', 'Blocked'])
+        answers = dict(ok=True, later=True)
+        self.assertIn('as soon as it can', cx('--board-status', 'Todo'))
+        answers = dict(error='The board has no column "Tod". It has: "Todo"')
+        with self.assertRaisesRegex(supervisor.Problem, 'no column "Tod"'):
+            cx('--board-status', 'Tod')
+        answers = None
+        with self.assertRaisesRegex(supervisor.Problem, 'older CX version, which cannot change the columns'):
+            cx('--board-status', 'Todo')
+        with self.assertRaisesRegex(supervisor.Problem, 'names of columns'):
+            cx('--board-status', ' , ')
+        self.assertEqual(asked, [])
         # A number of rounds that somebody set once counts more than a tier. Nobody noticed that before.
         answers = dict(fixedRounds=dict(issues=[], rounds=25), **{'9': dict(ok=True, when='from its next step on', fixed=25)})
         self.assertEqual(cx('--limits', 'marathon'), f'CX has given the queue {BATCH[:8]} Marathon limits. #9 uses them from its next step on.\nThe limit of 25 correction rounds stays, '

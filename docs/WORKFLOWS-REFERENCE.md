@@ -884,7 +884,7 @@ Use the replacement workflow ID for controls.
 
 `cx workflows supervise` starts a batch and looks after it, or adopts a batch or single
 workflows by their full IDs. `--max-active` is 1 to 20, `--interval` 15 to 300 seconds
-(default 60). `--board`, `--board-status`, `--exclusive`, `--cli` and `--account` apply to a
+(default 60). `--board`, `--exclusive`, `--cli` and `--account` apply to a
 new batch, and so do `--check`, `--check-for`, `--skip-check`, `--draft` and `--continue-drafts`. Put other options of
 `cx workflows issues` after `--`, for example `-- --no-merge`.
 
@@ -904,7 +904,7 @@ new batch, and so do `--check`, `--check-for`, `--skip-check`, `--draft` and `--
 | `--skip-check ISSUE=NAME` | This issue goes without this check. The checks `offline`, `docs` and `diff` always run, and one other test has to remain. Repeatable |
 
 `supervise QUEUE` with `--max-active`, `--share-limit`, `--limits`, `--limits-for`, `--max-rounds`, `--tokens-per-day`, `--continue-drafts`,
-`--draft`, `--check-for` or `--skip-check` changes a queue that runs. A new limit does not interrupt anything: what works already ends its step first.
+`--draft`, `--check-for`, `--skip-check` or `--board-status` changes a queue that runs. A new limit does not interrupt anything: what works already ends its step first.
 For several single workflows, `--max-active` also keeps their order: CX pauses the later ones
 between two steps and continues them one after the other. If you continue one yourself, CX leaves
 it alone. `cx workflows pause ID --between-steps` is the same kind of pause. A
@@ -986,7 +986,7 @@ a notice before the last decision. Questions about sensitive files and limits al
 | `supervisor` | Whether the process runs or hangs, and its last sign of life |
 | `lastAttempt`, `lastSuccess`, `failedLooks`, `error`, `nextLook` | The last looks at the state. A growing gap between the first two means that CX cannot see the queue |
 | `lastProgress` | The last new step, commit, check, CI result, write or question. Reading the same state again does not count |
-| `board`, `refused` | The board with its last error and the time of its `next` try, the columns that CX takes and the cards that it left at the start. Issues that CX cannot take, with the reason. It looks at them again every hour |
+| `board`, `refused` | The board with its last error and the time of its `next` try, the columns that CX takes and the cards that it leaves, and as `missing` a chosen column that the board does not have. Issues that CX cannot take, with the reason. It looks at them again every hour |
 | `repository`, `limit`, `sharesLimit` | The folder of the repository, and how many issues may run at once |
 | `limits`, `today` | The [tier](WORKFLOWS.md#limit-tiers) of the queue. The measured `tokens` since midnight, the `most` that you allow, and `waitsUntil` if they are used up |
 | `issues` | For each issue `state`, its `limits`, `reason`, `lastSeen`, `lastProgress`, `phase`, `worker`, `revision`, `baseHead`, `candidateHead`, `question` and `nextCommand`. After a recovery also `tries` at the same step, and `nextTry` as long as CX tries again. A question has `answeredBy`, the `reason` if you have to answer it, and `decisionsLeft` for an assistant |
