@@ -110,27 +110,15 @@ function matchesReview(state,review,data) {
   // Reconstruct it using the reviewed base, never the post-merge branch tip.
   return fingerprintOf({...data,state:'open',base:state.reviewBase||state.base})===review.fingerprint;
 }
-// The same as the review saw, apart from the checks. Jobs can still start or end while GitHub merges, and after that.
-const sameButChecks=(state,review,data)=>matchesReview(state,review,data && {...data,checks:{...data.checks,generation:review.checkGeneration}});
 function closureReview(state) {
   const g=state.github;
-  if (state.status!=='blocked' || state.active || state.cancelRequested ||
+  if (state.status!=='blocked' || state.error!==mergeBlocked || state.active || state.cancelRequested ||
       !fullSha(g?.merge?.commit) || g.merge.pr!==g.pr || g.intent || !state.coordinator ||
-      !g.lateChecks && (state.error!==mergeBlocked || !state.pending.length)) return;
-  const write=g.lateChecks?lastMerge(state):g.writes.at(-1), review=write?.payload?.review;
-  if (write?.kind==='merge' && write.outcome==='confirmed' && review && (review.completeIssue || !closesIssue(state)) &&
+      !state.brief.actions.includes('close-issue') || !state.pending.length) return;
+  const write=g.writes.at(-1), review=write?.payload?.review;
+  if (write?.kind==='merge' && write.outcome==='confirmed' && review?.completeIssue &&
       write.payload.head===review.head && review.head===g.merge.head && review.coordinator===state.coordinator && review.revision===state.revision &&
-      (g.lateChecks && state.preset || state.pending.every(({event})=>event.event==='metadata' && sameButChecks(state,review,event.data)))) return review;
-}
-// What has definitely failed. A job that still runs, or that never got a machine, has not.
-function failedChecks({checks},repository) {
-  const idle=new Set((checks?.unstarted||[]).map(row=>row.run)), never=new Set((checks?.unstarted||[]).flatMap(row=>row.jobs));
-  const runs=(checks?.actions||[]).filter(run=>run.status==='completed'&&run.conclusion!=='success'&&!idle.has(run.id))
-    .map(run=>'https://github.com/'+repository+'/actions/runs/'+run.id+' ('+run.conclusion+')');
-  const rows=(checks?.missing||[]).flatMap(check=>[
-    ...checks.observations.filter(row=>matchesCheck(check,row)&&!row.notStarted&&!never.has(row.id)&&row.status==='completed'&&row.conclusion!=='success'),
-    ...checks.statuses.filter(row=>!check.appId&&row.name===check.context&&['failure','error'].includes(row.state))]);
-  return [...new Set([...rows.map(row=>'check '+row.name+' ('+(row.conclusion||row.state)+')'),...runs])];
+      state.pending.every(({event})=>event.event==='metadata' && matchesReview(state,review,event.data))) return review;
 }
 // CX closes the issue after the merge, so it needs a clear yes for the whole issue. The permission in the brief is no
 // such yes. Without it, nothing is merged. An older CX could merge first and then had no way to go on.
@@ -1035,52 +1023,22 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const off=await switchedOff(base(state));
     return files.filter(file=>!off.has(file));
   }
-  // The merge is done, and only the checks are others than in the review. All of them have to pass before the workflow ends.
-  function judgeLateChecks(state,reviewable) {
-    const g=state.github,failed=failedChecks(g.snapshot,g.repository);
-    g.lateChecks=true;
-    state.accepted=g.review=null;
-    delete state.error;
-    if(!failed.length) {
-      delete g.completion;
-      const open=pendingRequirements(state);
-      waitFor(state,g.snapshot.checks?.unstarted?open:'Pull request #'+g.pr+' is merged. CX still waits for checks that were not finished: '+open);
-      save(state);return false;
-    }
-    const what='Pull request #'+g.pr+' is merged, but these checks did not pass afterwards: '+failed.slice(0,8).join(', ')+'.';
-    state.status='blocked';
-    state.error=what+' If it was only by chance, start them again on GitHub and resume this workflow when they have passed. If the change needs a correction, open a new issue for it.'+
-      (reviewable?' Should CX close issue #'+g.issue+' as it is?':closesIssue(state)?' CX has not closed issue #'+g.issue+'. Close it yourself if it is complete as it is.':'');
-    if(reviewable) { g.completion={reason:what,asked:true};state.onlyOwner=true; }
-    save(state);return false;
-  }
-  // The owner has answered, for example after starting a job again. What runs now has to end before anybody decides.
-  async function awaitLateChecks(state) {
-    await reconcile(state);
-    if(state.github.snapshot.checks?.successful || failedChecks(state.github.snapshot,state.github.repository).length) return false;
-    judgeLateChecks(state,true);
-    return true;
-  }
   async function completeMerge(state,review) {
     const g=state.github;
     // Confirmation is durable even if a subsequent PR read still says open.
     const unchanged=review.revision===state.revision && review.head===git(state.worktree,['rev-parse','HEAD']) &&
-      sameButChecks(state,review,g.snapshot);
+      matchesReview(state,review,g.snapshot);
     if(unchanged) state.pending=state.pending.filter(({event})=>
-      event.event!=='metadata' || !sameButChecks(state,review,event.data));
-    const reviewable=!!state.preset && closesIssue(state) && !state.cancelRequested, changed=!unchanged || state.pending.length>0;
-    // Comments wait until the checks are done, so that one look is enough.
-    if(!g.snapshot.checks?.successful && !state.cancelRequested && (!changed || reviewable)) return judgeLateChecks(state,reviewable);
-    if(changed) {
-      // New comments: somebody looks at them before the issue is closed.
-      if(reviewable && (!g.completion || g.lateChecks)) {
-        delete g.lateChecks;
-        g.completion={reason:'New comments or a new brief arrived with the merge'};
+      event.event!=='metadata' || !matchesReview(state,review,event.data));
+    const reviewable=!!state.preset && closesIssue(state) && !state.cancelRequested;
+    if(!unchanged || state.pending.length) {
+      // New comments or checks: somebody looks at them before the issue is closed.
+      if(reviewable && !g.completion) {
+        g.completion={reason:'New comments, checks or a new brief arrived with the merge'};
         state.accepted=null;state.status='ready';state.next='review';save(state);return false;
       }
       state.status='blocked';state.error=mergeBlocked;save(state);return false;
     }
-    if(g.lateChecks) { delete g.lateChecks;delete g.completion; }
     if(reviewable && !review.completeIssue) {
       g.completion ||= {reason:'The review before the merge did not confirm the whole issue'};
       state.accepted=null;state.status='ready';state.next='review';save(state);return false;
@@ -1105,7 +1063,6 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     if(!unconfirmedMerge(state) || decision.head!==head || decision.completeIssue!==true) throw Error('Missing confirmed merge review');
     g.completion={...g.completion,confirmed:true,head,revision:state.revision,coordinator:state.coordinator,at:new Date().toISOString()};
     delete g.completion.asked;
-    delete g.lateChecks;
     state.accepted={head,revision:state.revision,coordinator:state.coordinator,at:g.completion.at};
     save(state);
     await closeIssue(state,{head:g.merge.head,completeIssue:true});
@@ -1146,7 +1103,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       delete state.error;state.status='completed';save(state);return true;
     }
     if(!fullSha(g?.merge?.commit)||g.merge.pr!==g.pr||g.intent||!review||review.head!==g.merge.head||write.payload.head!==review.head) return false;
-    if(unconfirmedMerge(state) && !(g.lateChecks && state.status==='waiting')) return false;
+    if(unconfirmedMerge(state)) return false;
     requireAction(state,'merge');
     await reconcile(state);
     return completeMerge(state,review);
@@ -1249,6 +1206,6 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const issue=await api('GET',base(state)+'/issues/'+g.issue);if(issue.state==='closed')return;
     await write(state,'close-issue',{issue:g.issue,head:review.head},()=>api('PATCH',base(state)+'/issues/'+g.issue,{state:'closed'}));
   }
-  return {initialize,switchedOff,feedback,resumeClosure,finishMerged,awaitLateChecks,confirmCompletion,settledOutside,closedAlready,neverArrived,runAgain,lookForMachines,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
+  return {initialize,switchedOff,feedback,resumeClosure,finishMerged,confirmCompletion,settledOutside,closedAlready,neverArrived,runAgain,lookForMachines,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
 }
 module.exports={publicReason,ghReason,retryTime,NO_LOGIN,hasLogin,anonymous,anonymousError,closesIssue,unconfirmedMerge,incomplete,closesOthers,maintainerComment,feedbackText,feedbackLocation,matchesCheck,githubTransport,closureReview,waitFor,pendingRequirements,closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError,temporary};
