@@ -3106,6 +3106,16 @@ class Handover(Case):
         edits = len(self.discord.requests)
         await self.poll_computer(self.bot)
         self.assertEqual(len(self.discord.requests), edits)  # Nothing changed.
+        # A time that makes no sense is left out. It must not hide the replies.
+        file = self.plugin / 'state'
+        saved = json.loads(file.read_text())
+        for number, bad in enumerate((float('nan'), float('inf'), -5, 1e300, 10**400, time.time() + 86400)):
+            saved['work']['background'][number % 6][2] = bad
+        file.write_text(json.dumps(saved))
+        self.claude_writes(self.claude_record('a1', 'The reply on the computer', 'assistant'))
+        await self.poll_computer(self.bot)
+        self.assertIn('The reply on the computer', str(self.discord.messages[self.channel]))
+        self.assertRegex(shown()[0], r'(?s)\[redacted\\\] 0\n.*\[redacted\\\] 4\n')
         # The report of a task takes it away, and the end of the session everything.
         self.term.hook('UserPromptSubmit', prompt='<task-notification>\n<task-id>b0</task-id>\n</task-notification>')
         await self.poll_computer(self.bot)
