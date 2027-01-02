@@ -2381,6 +2381,51 @@ class RemovalTests(unittest.TestCase):
             state.write_text(json.dumps(dict(id=B, brief=dict(platform='codex'), status='interrupted')))
             self.assertIsNone(native_claim(self.home, 'codex', C, self.env))
 
+    def test_a_conversation_from_another_folder_is_free_during_a_start(self):
+        from cx_workflows import native_claim, start_message
+        worktree = f'/cx-env/workflows/{B}/worktree'
+        for agent in ('codex', 'claude'):
+            history = self.home/'history'/agent
+            claims = history/'cx-workflow-owned'
+            claims.mkdir(mode=0o700, parents=True)
+            marker = claims/(C+'.starting')
+            marker.write_text(json.dumps(dict(workflowId=B)))
+            marker.chmod(0o600)
+            os.utime(marker, (10, 10))
+            directory = history/('sessions/2026/01/01' if agent == 'codex' else 'projects/example')
+            directory.mkdir(parents=True)
+            file = directory/(('rollout-2026-01-01T00-00-00-' if agent == 'codex' else '')+A+'.jsonl')
+
+            def first(cwd, identity=A):
+                if agent == 'codex':
+                    return json.dumps(dict(type='session_meta', payload=dict(id=identity, cwd=cwd)))+'\n'
+                return json.dumps(dict(type='mode', sessionId=identity))+'\n'+json.dumps(dict(type='user', sessionId=identity, cwd=cwd))+'\n'
+            later = json.dumps(dict(type='user', sessionId=A, cwd='/workspace', payload=dict(cwd='/workspace')))+'\n'
+            claim = lambda: native_claim(self.home, agent, A, self.env)
+            for text, free in ((first('/workspace'), True), (first('/workspace')+first(worktree), True), ('', False), (first('/workspace')[:-1], False),
+                               (first(worktree)+later, False), (first(worktree+'/src'), False), (first('/workspace', C), False), (first(None), False),
+                               ('no JSON\n'+first('/workspace'), False), ('[]\n'+first('/workspace'), False)):
+                with self.subTest(agent=agent, text=text[:120]):
+                    file.write_text(text)
+                    self.assertIs(claim(), False if free else None)
+                    self.assertEqual(B[:8] in start_message(self.home, agent, A, self.env), not free)
+            file.write_text(first('/workspace'))
+            self.assertIs(claim(), False)
+            # A second file, a link, a marker that cannot be read and an explicit owner keep the rule.
+            second = file.with_name(file.name.replace(A, A+'_'+C)) if agent == 'codex' else history/'projects/other'/file.name
+            second.parent.mkdir(exist_ok=True)
+            second.write_text(first(worktree))
+            self.assertIsNone(claim())
+            second.unlink()
+            second.symlink_to(file)
+            self.assertIsNone(claim())
+            second.unlink()
+            marker.write_text('{}')
+            os.utime(marker, (10, 10))
+            self.assertIsNone(claim())
+            (claims/(A+'.json')).touch()
+            self.assertIs(claim(), True)
+
     def test_killed_start_protects_only_possible_transcripts(self):
         from cx_workflows import native_claim
         root = self.workflow(starter=None, child=None)

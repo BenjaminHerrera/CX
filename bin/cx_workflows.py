@@ -440,6 +440,46 @@ def unrelated_start(history, agent, ids, marker, environment):
     return stopped is None and start_end(marker, environment) == 0
 
 
+def began_elsewhere(history, agent, identity, marker):
+    """Whether the first folder of a conversation proves that the start behind this marker did not create it.
+
+    Every worker starts in the worktree of its workflow, and the ID of the workflow is a part of that path.
+    The CLI writes the folder to the top of its file. A missing, unfinished or compressed file proves nothing.
+    """
+    found = False
+    try:
+        if not private(marker) or marker.stat().st_size > 65536:
+            return False
+        owner = json.loads(marker.read_text())['workflowId']
+        if not UUID.fullmatch(owner):
+            return False
+        for pattern in (f'sessions/**/*{identity}*', f'archived_sessions/**/*{identity}*') if agent == 'codex' else (f'projects/*/{identity}.jsonl',):
+            for file in history.glob(pattern):
+                if file.resolve() != file.absolute():
+                    return False
+                with os.fdopen(os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                        return False
+                    folder = None
+                    for _ in range(1 if agent == 'codex' else 50):
+                        line = stream.readline(4*1024*1024)
+                        row = json.loads(line)
+                        if not line.endswith(b'\n') or not isinstance(row, dict):
+                            return False
+                        start = row['payload'] if agent == 'codex' and row['type'] == 'session_meta' else row
+                        if 'cwd' in start:
+                            if start['id' if agent == 'codex' else 'sessionId'] == identity:
+                                folder = start['cwd']
+                            break
+                if not isinstance(folder, str) or not folder.startswith('/') or owner in folder:
+                    return False
+                found = True
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return False
+    return found
+
+
 def tiers():
     """How far CX goes by itself: the limits of Standard, Extended and Marathon. The container has the same file. None means no end."""
     return json.loads((Path(__file__).resolve().parent.parent/'container'/'cx-limits.json').read_text())
@@ -554,7 +594,7 @@ def native_claim(data_home, agent, identity, environment=None):
         for name in files:
             if name.endswith('.starting'):
                 marker = history/'cx-workflow-owned'/name
-                if not unrelated_start(history, agent, [identity], marker, environment):
+                if not began_elsewhere(history, agent, identity, marker) and not unrelated_start(history, agent, [identity], marker, environment):
                     return None
         # A claim can replace a marker while transcript or Docker checks run.
         if (history/'cx-workflow-owned'/'.mutation').exists():
@@ -575,7 +615,8 @@ def start_message(data_home, agent, identity, environment=None):
             if not private(marker) or marker.stat().st_size > 65536:
                 continue
             owner = json.loads(marker.read_text())['workflowId']
-            if UUID.fullmatch(owner) and not unrelated_start(history, agent, [identity], marker, environment):
+            if (UUID.fullmatch(owner) and not began_elsewhere(history, agent, identity, marker)
+                    and not unrelated_start(history, agent, [identity], marker, environment)):
                 return (f'Workflow {owner[:8]} is starting. Try again in a few seconds. '
                         f'If this stays, run: cx workflows status {owner[:8]}')
     except (OSError, ValueError, KeyError, TypeError):

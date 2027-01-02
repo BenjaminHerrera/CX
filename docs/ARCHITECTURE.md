@@ -883,7 +883,9 @@ mutation gate serializes ownership publication with archive/delete operations.
 Codex native initialization publishes a conservative starting guard before spawn,
 then replaces it with the authoritative `thread.started` identity; Claude can
 preassign a supported explicit session UUID. Starting and uncertain records block
-mutation until reconciled. Waiting and paused contexts retain ownership. Display
+mutation until reconciled. Opening a conversation during a start is allowed only if its
+native file proves that it began outside of this workflow's worktree, where every worker
+starts. Waiting and paused contexts retain ownership. Display
 projections cannot authorize mutation or establish liveness.
 
 Claude subagent membership uses a separate `kind: "claude-subagent"` record with
