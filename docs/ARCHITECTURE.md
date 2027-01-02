@@ -111,7 +111,9 @@ for open live integration gates; fixtures do not prove live terminal or site par
 
 Sessions, `cx sessions remove ID`, `cx workflows remove ID` and the Discord
 menu share the host planner in `bin/cx_delete.py`. It checks native descendants
-and joins exact `startingSession` IDs to CX workflow records. The host binds
+and joins exact `startingSession` IDs to CX workflow records. Queues from before
+this ID was passed on take it from the record of the supervisor, for the display
+and for the selection of a deletion. The saved state stays as it is. The host binds
 project paths to the data home and environment store by context hash. The
 brief supplies only the path within a known mount.
 

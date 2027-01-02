@@ -2,6 +2,22 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## Unreleased
+
+### 🐛 Fixed
+
+- **A queue stands below its conversation in Sessions.** If an assistant handed a queue over, its workflows stood at the top level, and the
+  conversation had no **+** or **-**. This also works for queues that exist already. A queue with several issues keeps its one row there.
+  See [Follow Workflows](docs/SESSIONS.md#follow-workflows). ([#215](https://github.com/BenjaminHerrera/CX/issues/215))
+- **Deleting a conversation also deletes the queues that it handed over,** as the tree shows them. CX lists them first and asks, as before.
+  The supervisor then no longer looks for a deleted queue. ([#215](https://github.com/BenjaminHerrera/CX/issues/215))
+
+### 🔧 For Developers
+
+- The outdated page `docs/CX25-VALIDATION.md` is gone. ([#212](https://github.com/BenjaminHerrera/CX/issues/212))
+
 <a id="2120"></a>
 
 ## 🔄 2.12.0 — 2027-01-01

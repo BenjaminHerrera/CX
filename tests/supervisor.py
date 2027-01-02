@@ -3284,6 +3284,30 @@ class Records(Case):
                 cx('supervise', *arguments)
         self.assertEqual((self.store.root.stat().st_mode & 0o777, {file.stat().st_mode & 0o777 for file in self.store.root.iterdir()}), (0o700, {0o600}))
 
+    def test_a_queue_knows_the_conversation_that_started_it(self):
+        extras, started = [], []
+
+        def runner(_, settings=None, **extra):
+            def run(*arguments, given=None, timeout=None):
+                if arguments[1] == 'issues':
+                    started.append(arguments)
+                    extras.append(extra)
+                    return 0, json.dumps(dict(id=str(uuid.uuid4()))) + '\n', ''
+                return 0, '{}', ''
+            return run
+        session = str(uuid.uuid4())
+        for options, wanted in [(('--session', 'codex:' + session, '--cli', 'codex'), dict(CX_DISCORD_STARTER=session)),
+                                (('--session', 'codex:' + session, '--cli', 'claude'), {}),  # Another assistant cannot have this conversation.
+                                (('--cli', 'codex'), {}), ((), {})]:
+            with self.subTest(options=options), mock.patch.object(supervisor, 'runner', runner), mock.patch.object(supervisor, 'ensure'), contextlib.redirect_stdout(io.StringIO()):
+                supervisor.main(['supervise', str(self.data), 'cx', str(len(started) + 1), '--project', str(self.data), *options, '--authorize'])
+            self.assertEqual(extras[-1], wanted)
+            self.assertNotIn('--session', started[-1])
+        # A helper of another conversation does not pass its own one on.
+        with mock.patch.dict(os.environ, CX_DISCORD_STARTER=session):
+            read = ('-c', 'import os; print(os.environ.get("CX_DISCORD_STARTER"))')
+            self.assertEqual([supervisor.runner(sys.executable, {}, **extra)(*read)[1].strip() for extra in ({}, dict(CX_DISCORD_STARTER='mine'))], ['None', 'mine'])
+
     def test_repositories_below_one_folder(self):
         """The repository can be anywhere in the project or in an added folder. Two of them do not mix."""
         calls, batches = [], iter([BATCH, '33333333-3333-4333-8333-333333333333', '44444444-4444-4444-8444-444444444444'])
