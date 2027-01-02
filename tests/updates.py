@@ -153,6 +153,15 @@ class Update(unittest.TestCase):
         self.assertEqual(len([call for call in self.docker()['calls'] if call[0] == 'build']), 2)
         self.publish('3.0.0')  # An older release never replaces a newer version.
         self.assertIn('3.0.1 is the newest release', self.cx())
+        # The installer writes to a log. What the owner has to do is shown.
+        config = self.home / '.local' / 'share' / 'cx' / 'config' / 'config.toml'
+        own = config.read_text().replace('Scheduled tasks, automations', 'Tasks, automations')
+        config.write_text(own)
+        self.publish('3.0.2')
+        shown = self.cx()
+        self.assertIn('Your own text for Codex in config.toml stays', shown)
+        self.assertIn('CX 3.0.2 is installed', shown)
+        self.assertEqual(config.read_text(), own)
 
     def test_old_images_go_only_when_nobody_needs_them(self):
         self.install()
