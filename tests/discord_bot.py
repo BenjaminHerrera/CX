@@ -3745,14 +3745,17 @@ class Handover(Case):
             writer.close()
 
         self.addCleanup(setattr, relay, 'ROOT', relay.ROOT)
-        relay.ROOT = self.home
+        # The path of a socket has at most 107 characters, and the folder for temporary files can be deep.
+        sockets = tempfile.TemporaryDirectory(dir='/tmp', ignore_cleanup_errors=True)
+        self.addCleanup(sockets.cleanup)
+        relay.ROOT = self.sockets = Path(sockets.name)
         for name, handler in [('server', server), ('client', self.view.client)]:
-            listener = await asyncio.start_unix_server(handler, self.home / name)
+            listener = await asyncio.start_unix_server(handler, self.sockets / name)
             self.addCleanup(listener.close)
         peer = ('import sys;sys.path.insert(0,sys.argv[1]);import cx_codex_open as r;'
                 'r.ROOT=r.Path(sys.argv[2]);r.peer(*sys.argv[3:])')
         patch = mock.patch.object(module.sessions, 'command', return_value=[
-            sys.executable, '-IBc', peer, str(ROOT / 'container'), str(self.home)])
+            sys.executable, '-IBc', peer, str(ROOT / 'container'), str(self.sockets)])
         patch.start()
         self.addCleanup(patch.stop)
         return bot, channel, bot.talks[channel]
@@ -4086,8 +4089,8 @@ class Handover(Case):
         bot, channel, talk = await self.shared_codex()
         self.view.select()
         self.view.policy = dict(sandbox='read-only', approvalPolicy='on-request')
-        async with await asyncio.start_unix_server(self.view.terminal, self.home / 'terminal'):
-            reader, writer = await asyncio.open_unix_connection(self.home / 'terminal')
+        async with await asyncio.start_unix_server(self.view.terminal, self.sockets / 'terminal'):
+            reader, writer = await asyncio.open_unix_connection(self.sockets / 'terminal')
             self.addCleanup(writer.close)
             writer.write(b'GET / HTTP/1.1\r\nSec-WebSocket-Key: abc\r\n\r\n')
             await reader.readuntil(b'\r\n\r\n')
@@ -4106,7 +4109,7 @@ class Handover(Case):
             self.assertEqual(reply['approvalPolicy'], 'on-request')
             self.assertEqual(self.view.thread, self.ONE)
             # Parent delivery uses a separate native WebSocket bound to the display.
-            parent, peer = await asyncio.open_unix_connection(self.home / self.ONE)
+            parent, peer = await asyncio.open_unix_connection(self.sockets / self.ONE)
             self.addCleanup(peer.close)
             peer.write(b'GET / HTTP/1.1\r\nSec-WebSocket-Key: abc\r\n\r\n')
             await asyncio.wait_for(parent.readuntil(b'\r\n\r\n'), 3)
@@ -4123,7 +4126,7 @@ class Handover(Case):
             self.assertEqual((await receive())['result']['thread']['id'], self.TWO)
             await self.until(lambda: not talk.joined)
             self.assertEqual(self.view.thread, self.TWO)
-            self.assertFalse((self.home / self.ONE).exists())
+            self.assertFalse((self.sockets / self.ONE).exists())
             self.assertEqual(await asyncio.wait_for(parent.read(), 3), b'')
             writer.close()
             await self.until(lambda: self.view.thread is None)
