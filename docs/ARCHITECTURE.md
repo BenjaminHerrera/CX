@@ -380,6 +380,11 @@ the bot. It reads the saved states through `cx workflows list` and acts only thr
 commands, with the policy that the owner saved. The bot takes `notice` and `decide` on its
 socket, posts each notice once and returns the ID of the message as the receipt.
 
+**Workflow cards.** The bot keeps one card per workflow and edits it in place. For each
+project it remembers which workflows had ended before its first look. Every other ended
+workflow gets its card and one message, also if it started and ended between two looks or
+while the bot was off.
+
 **Timers.** `/timer` stores a text and a time under the conversation ID in the bot's
 private state. A due timer enters the same queue as a message of the owner, so it has no
 rights of its own. Only the owner can create one, and an assistant cannot. The bot checks
