@@ -193,7 +193,8 @@ It selects `pull_request` jobs targeting that branch. The plan records the
 file, job ID, display names, conditions and uncertainties. For matrix jobs,
 expressions and reusable workflows it may obtain names from an earlier
 successful PR run if the workflow file at that run's head matches the base
-file exactly. CX matches exact static names first, then the longest matching
+file exactly. The same applies to workflows of the same repository that it calls
+with `uses: ./.github/workflows/NAME.yml`. CX matches exact static names first, then the longest matching
 literal prefix. When prefixes tie, any unconditional match keeps the check
 mandatory. CX leaves unresolved names out and reports the gap. That includes
 names or matrices that change with each pull request, such as names with the
@@ -367,6 +368,7 @@ Existing workflows keep their saved limits and usage when CX is upgraded.
 | A local check cannot start, or did not finish twice in a row | Correct it, leave it out, or raise `limits.checkSeconds` |
 | It is not confirmed that the issue is complete | Say what is missing, or that it is complete as it is |
 | Somebody closed the pull request on GitHub | Open it again, or cancel the issue |
+| A check failed after the merge | Start it again on GitHub, and resume the workflow or its batch when it has passed. Or say that CX should close the issue as it is. Without the issue preset, close it yourself |
 | `Merge confirmed; new evidence needs review` | Only without the issue preset. The PR is merged, but the issue is still open. Run `cx workflows resume ID` on your computer, `cx-workflow resume ID` inside CX, or resume the batch. If a new comment is the reason, close the issue yourself |
 
 ### Sensitive Paths
@@ -737,10 +739,25 @@ success. Discovered jobs with `if`, path filters or a `types` list missing
 either `opened` or `synchronize` only have to succeed when they run. This also
 applies to jobs that depend on them through one or more `needs` declarations.
 The plan names the conditional prerequisites for each job. CX ignores
-a skipped run only if all its jobs are skipped and listed as
-conditional. GitHub-required jobs remain mandatory. CX checks for newly
-started jobs after marking a draft ready. `waitReason` names outstanding
+a skipped run only if all its jobs are skipped and have a condition.
+GitHub-required jobs remain mandatory. `waitReason` names outstanding
 checks. A failed job goes back to the implementer for correction.
+
+**Drafts.** When the plan is made, CX also notes which workflows GitHub can skip as a
+whole, and which start for `ready_for_review` (`draftWorkflows` in the plan). If only
+checks from these are missing, CX marks the draft ready after the last review. They have
+to pass before another last review leads to the merge. CX also gives other jobs
+that start for `ready_for_review` two minutes to appear. A file that CX cannot read is
+not in the plan, and then a skipped run blocks the merge.
+
+**Workflows that are switched off.** If a discovered job has no run, CX asks GitHub
+whether its workflow is switched off, and then no longer waits for it. The journal
+has one `workflow-switched-off` entry for each file. Checks that GitHub or your
+`requiredChecks` name stay required.
+
+**After the merge.** If a job started or ended only then, the issue stays open until all
+checks have passed. Nobody has to review them again. After a failure, CX stops and names
+the runs.
 
 CX stops on unreadable branch rules unless GitHub explicitly says the plan
 or repository visibility prevents their use. The issue plan identifies those
@@ -801,7 +818,7 @@ These are the names that GitHub uses for fine-grained tokens:
 | | Classic protection, if the branch is protected | Administration: read |
 | | Commit statuses | Commit statuses: read |
 | | Check runs | Not available to fine-grained tokens in private repositories |
-| | Actions runs and jobs | Actions: read |
+| | Actions workflows, runs and jobs | Actions: read |
 | | PRs, reviews and review comments | Pull requests: read |
 | | Issue and its comments | Issues: read |
 | Plan and review comments | Comment on the issue or PR | Issues: write |

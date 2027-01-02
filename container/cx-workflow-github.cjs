@@ -110,15 +110,27 @@ function matchesReview(state,review,data) {
   // Reconstruct it using the reviewed base, never the post-merge branch tip.
   return fingerprintOf({...data,state:'open',base:state.reviewBase||state.base})===review.fingerprint;
 }
+// The same as the review saw, apart from the checks. Jobs can still start or end while GitHub merges, and after that.
+const sameButChecks=(state,review,data)=>matchesReview(state,review,data && {...data,checks:{...data.checks,generation:review.checkGeneration}});
 function closureReview(state) {
   const g=state.github;
-  if (state.status!=='blocked' || state.error!==mergeBlocked || state.active || state.cancelRequested ||
+  if (state.status!=='blocked' || state.active || state.cancelRequested ||
       !fullSha(g?.merge?.commit) || g.merge.pr!==g.pr || g.intent || !state.coordinator ||
-      !state.brief.actions.includes('close-issue') || !state.pending.length) return;
-  const write=g.writes.at(-1), review=write?.payload?.review;
-  if (write?.kind==='merge' && write.outcome==='confirmed' && review?.completeIssue &&
+      !g.lateChecks && (state.error!==mergeBlocked || !state.pending.length)) return;
+  const write=g.lateChecks?lastMerge(state):g.writes.at(-1), review=write?.payload?.review;
+  if (write?.kind==='merge' && write.outcome==='confirmed' && review && (review.completeIssue || !closesIssue(state)) &&
       write.payload.head===review.head && review.head===g.merge.head && review.coordinator===state.coordinator && review.revision===state.revision &&
-      state.pending.every(({event})=>event.event==='metadata' && matchesReview(state,review,event.data))) return review;
+      (g.lateChecks && state.preset || state.pending.every(({event})=>event.event==='metadata' && sameButChecks(state,review,event.data)))) return review;
+}
+// What has definitely failed. A job that still runs, or that never got a machine, has not.
+function failedChecks({checks},repository) {
+  const idle=new Set((checks?.unstarted||[]).map(row=>row.run)), never=new Set((checks?.unstarted||[]).flatMap(row=>row.jobs));
+  const runs=(checks?.actions||[]).filter(run=>run.status==='completed'&&run.conclusion!=='success'&&!idle.has(run.id))
+    .map(run=>'https://github.com/'+repository+'/actions/runs/'+run.id+' ('+run.conclusion+')');
+  const rows=(checks?.missing||[]).flatMap(check=>[
+    ...checks.observations.filter(row=>matchesCheck(check,row)&&!row.notStarted&&!never.has(row.id)&&row.status==='completed'&&row.conclusion!=='success'),
+    ...checks.statuses.filter(row=>!check.appId&&row.name===check.context&&['failure','error'].includes(row.state))]);
+  return [...new Set([...rows.map(row=>'check '+row.name+' ('+(row.conclusion||row.state)+')'),...runs])];
 }
 // CX closes the issue after the merge, so it needs a clear yes for the whole issue. The permission in the brief is no
 // such yes. Without it, nothing is merged. An older CX could merge first and then had no way to go on.
@@ -146,7 +158,10 @@ function pendingRequirements(state) {
   if(checks?.unstarted)return NO_MACHINE+checks.unstarted.map(row=>JSON.stringify(row.name)).join(', ')+', so no test has run. '+
     (state.github.again?.refused==='token'?'Start it again on GitHub later, because the token of CX may not (Actions: write). ':state.github.again?.refused?'CX has started it again '+AGAIN_MOST+' times, and stops now. Start it again on GitHub. ':
       state.preset&&state.brief.actions.includes('merge')?'CX starts it again later. ':'Start it again on GitHub later. ')+(checks.unstarted.find(row=>row.reason)?'GitHub says: '+checks.unstarted.find(row=>row.reason).reason:'GitHub names no reason. Often the included minutes are used up, or a spending limit or a payment is the cause');
-  const missing=(checks?.missing||[]).map(check=>'check '+check.context+(check.file?' ('+check.file+')':''));
+  if(checks?.afterDraft&&!state.brief.actions.includes('merge'))return 'GitHub starts '+checks.afterDraft.map(name=>'check '+name).join(', ')+' only when the pull request is no draft any more. This issue stops before the merge, so CX does not mark it ready. Mark pull request #'+state.github.pr+' ready on GitHub';
+  const skipped=' (GitHub skipped it'+(state.github.snapshot.draft?'':'. If it does not start by itself, close pull request #'+state.github.pr+' on GitHub and open it again')+')';
+  const missing=[...new Set((checks?.missing||[]).map(check=>'check '+check.context+(check.file?' ('+check.file+')':'')+
+    (checks.observations?.some(row=>row.notStarted&&matchesCheck(check,row))?skipped:'')))];
   for(const run of checks?.actions||[]) {
     if(run.status!=='completed'||run.conclusion!=='success')
       missing.push('Actions run '+run.id+' '+(run.conclusion||run.status));
@@ -163,6 +178,10 @@ function matchesCheck(check, row) {
     (check.file ? row.event === 'pull_request' && row.file === check.file : !row.actionsOnly) &&
     !(check.conditional && row.status === 'completed' && row.conclusion === 'skipped');
 }
+// Workflows for pull requests that GitHub can skip as a whole, or that start when a draft is marked ready.
+const draftWorkflows=state=>state.preset?.plan?.draftWorkflows||[];
+// After a draft was marked ready, the jobs for that can take a moment to appear. So long, CX does not merge without them.
+const READY_WAIT=120000;
 class NoCommitsError extends Error {}
 class GitHubError extends Error {
   constructor(message,status,response){
@@ -317,6 +336,7 @@ const REQUEST_CLASSES=[
   [/\/commits\/[^/]+\/status(?:es)?$/,'commit-status','Commit statuses: read'],
   [/\/commits\/[^/]+\/check-runs$/,'check-runs','a classic token with repo scope or gh OAuth login; fine-grained tokens cannot call the Checks API'],
   [/\/actions\/runs\/\d+\/jobs$/,'actions-jobs','Actions: read'],
+  [/\/actions\/workflows$/,'actions-workflows','Actions: read'],
   [/\/actions\/(?:workflows\/[^/]+\/)?runs$/,'actions-runs','Actions: read'],
   [/\/contents\//,'workflow-file','Contents: read'],
   [/\/git\/refs?\//,'git-ref','Contents: read'],
@@ -444,12 +464,17 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     });
     return [...new Map([...resolved,...legacy,...active].map(c=>[JSON.stringify(c),c])).values()].sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
   }
-  function latestActions(head,runs,fallback,required){
+  // The files of the workflows that somebody has switched off in the Actions tab. Without a clear answer, none counts as switched off.
+  async function switchedOff(root){
+    const rows=await list(root+'/actions/workflows','workflows').catch(error=>{if([403,404].includes(error.status)&&!error.rateLimited)return [];throw error;});
+    return new Set(rows.filter(row=>['disabled_manually','disabled_inactivity'].includes(row.state)).map(row=>row.path));
+  }
+  function latestActions(head,runs,fallback,required,drafts=[]){
     const latest=new Map();
     for(const run of runs){
       if(run.head_sha!==head)throw Error('Actions run returned another head');
       // Keep a newer push from hiding the PR run for a discovered job.
-      const byEvent=fallback || required.some(check=>check.file && check.file===run.path);
+      const byEvent=fallback || [...required,...drafts].some(row=>row.file && row.file===run.path);
       const key=byEvent?run.workflow_id+':'+run.event:run.workflow_id;
       const previous=latest.get(key),attempt=run.run_attempt||1;
       if(!previous||run.id>previous.id||run.id===previous.id&&attempt>previous.attempt)
@@ -458,14 +483,16 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     }
     return [...latest.values()].sort((a,b)=>a.id-b.id);
   }
-  async function actionsJobs(root,head,actions,required,fallback){
-    const jobs=[],notStarted=new Set();
+  async function actionsJobs(root,head,actions,required,fallback,drafts){
+    const jobs=[],notStarted=new Set(),skippedJobs=new Set();
     for(const run of actions){
       const discovered=required.filter(check=>check.file && run.event==='pull_request' && check.file===run.file);
       const conditional=new Set(discovered.filter(check=>check.conditional).map(check=>check.context));
+      const known=run.event==='pull_request' && drafts.find(row=>row.skips && row.file===run.file);
+      for(const name of known?.names||[])conditional.add(name);
       const skipped=conditional.size && run.status==='completed' && run.conclusion==='skipped';
       const observe=fallback && ['pull_request','push'].includes(run.event);
-      if(!discovered.length && !observe)continue;
+      if(!discovered.length && !observe && !skipped)continue;
       if(!Number.isSafeInteger(run.id)||!Number.isSafeInteger(run.workflow))throw Error('Invalid Actions run identity');
       const rows=await list(root+'/actions/runs/'+run.id+'/jobs?filter=latest','jobs');
       for(const job of rows){
@@ -481,9 +508,12 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       // A workflow with only skipped conditional jobs never started. Verify
       // the complete run, including jobs outside the configured list.
       if(skipped && rows.length && rows.every(job=>job.status==='completed' &&
-          job.conclusion==='skipped' && conditional.has(job.name))) notStarted.add(run.id);
+          job.conclusion==='skipped' && conditional.has(job.name))){
+        notStarted.add(run.id);
+        for(const job of rows)skippedJobs.add(job.id);
+      }
     }
-    return {jobs,started:actions.filter(run=>!notStarted.has(run.id))};
+    return {jobs,skippedJobs,notStarted:actions.filter(run=>notStarted.has(run.id)),started:actions.filter(run=>!notStarted.has(run.id))};
   }
   // GitHub also reports a failure if it never gave a job a machine, for example because the included minutes are used up. Then
   // no test has run, and no worker can correct anything. Its own words are an annotation of the job.
@@ -514,10 +544,10 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     }
     return found;
   }
-  async function checks(state,head,required){
-    const root=base(state);const status=await api('GET',root+'/commits/'+head+'/status');if(status.sha!==head)throw Error('Commit status returned another head');
+  async function checks(state,head,required,draft){
+    const root=base(state),drafts=draftWorkflows(state);const status=await api('GET',root+'/commits/'+head+'/status');if(status.sha!==head)throw Error('Commit status returned another head');
     const statuses=await list(root+'/commits/'+head+'/statuses');
-    let source='checks',checkRuns=[],actions,observations;
+    let source='checks',checkRuns=[],actions,observations,skippedJobs=new Set(),notStarted=[];
     try{checkRuns=await list(root+'/commits/'+head+'/check-runs?filter=latest','check_runs');}
     catch(error){
       if(error.status!==403||error.rateLimited)throw error;
@@ -527,11 +557,19 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     }
     try{
       const runs=await list(root+'/actions/runs?head_sha='+head,'workflow_runs');
-      actions=latestActions(head,runs,source==='actions',required);
-      if(required.length){
-        const {jobs,started}=await actionsJobs(root,head,actions,required,source==='actions');
-        actions=started;
-        observations=jobs;
+      actions=latestActions(head,runs,source==='actions',required,drafts);
+      // Without a run, a job of this list may never come. Checks that GitHub itself requires name no file, so they always stay.
+      const silent=required.filter(check=>check.file&&!check.conditional&&!actions.some(run=>run.file===check.file&&run.event==='pull_request'));
+      const off=silent.length?await switchedOff(root):new Set();
+      required=required.filter(check=>!silent.includes(check)||!off.has(check.file));
+      const files=[...new Set(silent.map(check=>check.file))].filter(file=>off.has(file)&&!state.github.switchedOff?.includes(file));
+      if(files.length){
+        state.github.switchedOff=[...state.github.switchedOff||[],...files];
+        journal(state,'workflow-switched-off',{files,message:'Switched off on GitHub, so CX does not wait for its jobs'});
+      }
+      if(required.length||drafts.length){
+        const result=await actionsJobs(root,head,actions,required,source==='actions',drafts);
+        ({started:actions,jobs:observations,skippedJobs,notStarted}=result);
       }
     }catch(error){
       if(error.githubRead)throw error;
@@ -542,7 +580,8 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const latestStatuses=new Map();for(const row of statuses){if(!latestStatuses.has(row.context))latestStatuses.set(row.context,{id:row.id,name:row.context,state:row.state,updated:row.updated_at});}
     // Checks alone lack the workflow and trigger. Use the jobs endpoint
     // for discovered checks and keep Checks evidence for ordinary rules.
-    observations=[...(observations||[]),...latest.values()].sort((a,b)=>a.id-b.id);
+    // A check run of GitHub Actions has the ID of its job.
+    observations=[...(observations||[]),...latest.values()].map(row=>row.conclusion==='skipped'&&skippedJobs.has(row.id)?{...row,notStarted:true}:row).sort((a,b)=>a.id-b.id);
     const commits=[...latestStatuses.values()].sort((a,b)=>a.id-b.id);
     const missing=[];
     for(const check of required){
@@ -553,9 +592,19 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
          candidates.some(row=>row.status!=='completed'||row.conclusion!=='success') ||
          commit && commit.state!=='success') missing.push(check);
     }
-    const successful=missing.length===0&&actions.every(run=>run.status==='completed'&&run.conclusion==='success');
+    const passed=actions.every(run=>run.status==='completed'&&run.conclusion==='success'),successful=missing.length===0&&passed;
+    // Checks that cannot come while the pull request is a draft. This only lets CX mark it ready. They have to pass before a merge.
+    // A name that begins with an expression can be any name.
+    const afterReady=check=>{
+      if(check.file||check.appId&&check.appId!==15368||!check.appId&&latestStatuses.has(check.context))return false;
+      const rows=observations.filter(row=>matchesCheck(check,row)),open=rows.filter(row=>row.status!=='completed'||row.conclusion!=='success');
+      if(rows.length)return open.length>0&&open.every(row=>row.notStarted);
+      return drafts.some(({file,late,names,starts})=>(names.includes(check.context)||starts.some(start=>check.context.startsWith(start)))&&
+        (notStarted.some(run=>run.file===file)||late&&!actions.some(run=>run.file===file&&run.event==='pull_request')));
+    };
+    const afterDraft=draft&&missing.length>0&&passed&&missing.every(afterReady)?missing.map(check=>check.context):null;
     const unstarted=successful?[]:await withoutMachine(state,head,root,actions);
-    return {head,source,required,observations,statuses:commits,actions,successful,missing,...(unstarted.length&&{unstarted}),generation:digest({source,required,observations,commits,actions})};
+    return {head,source,required,observations,statuses:commits,actions,successful,missing,...(afterDraft&&{afterDraft:[...new Set(afterDraft)]}),...(unstarted.length&&{unstarted}),generation:digest({source,required,observations,commits,actions})};
   }
   async function feedback(state,head){const reviews=new Map();const g=state.github,root=base(state);const sources=[];
     let bytes = 0;
@@ -617,7 +666,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       if(matches&&pr.head.sha===head)break;
       // Many repositories delete the branch together with the merge. The pull request still names its last commit.
       if(matches&&head===null&&pr.state==='closed'&&fullSha(pr.head.sha)){head=pr.head.sha;break;}
-      const remaining=Date.parse(push?.confirmedAt)+60000-Date.now();
+      const remaining=Date.parse(push?.confirmedAt)+60000-now();
       if(!matches||push?.kind!=='push'||push.outcome!=='confirmed'||!push.payload.before||
          push.payload.before!==pr.head.sha||push.payload.head!==head||g.expectedRemote!==head||
          !(remaining>0&&remaining<=60000))throw Error('PR and authorized branch identity/head disagree');
@@ -625,7 +674,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     }
     const branch = pr?.state === 'open' && state.brief.actions.includes('merge')
       ? await baseBranch(state) : undefined;
-    const required=await requirements(state,g.baseBranch,branch);const evidence=head?await checks(state,head,required):null;
+    const required=await requirements(state,g.baseBranch,branch);const evidence=head?await checks(state,head,required,!!pr?.draft):null;
     const feedbackGeneration=await feedback(state,head);
     if(pr&&Buffer.byteLength(pr.body||'')>32768)throw Error('PR body exceeds focused metadata limit');
     const snapshot={head,title:pr?.title||null,body:pr?redact(pr.body||''):null,pr:g.pr,url:pr?.html_url||null,base:branch?.commit.sha||null,draft:pr?.draft??null,merged:!!pr?.merged,mergeCommit:pr?.merge_commit_sha||null,state:pr?.state||null,mergeable:pr?.mergeable_state||null,nodeId:pr?.node_id||null,checks:evidence,feedbackGeneration};
@@ -805,7 +854,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     else if(intent.kind==='close-issue'){const issue=await api('GET',base(state)+'/issues/'+g.issue);confirmed=issue.state==='closed';}
     if(!confirmed)return false;
     if(intent.kind==='push')g.expectedRemote=intent.payload.head;
-    g.writes.push({...intent,outcome:'confirmed',confirmedAt:new Date().toISOString()});
+    g.writes.push({...intent,outcome:'confirmed',confirmedAt:new Date(now()).toISOString()});
     // A batch writes one comment for each of its up to 500 issues.
     // Every round writes twice, and a batch writes one comment for each of its up to 500 issues.
     if(g.writes.length>2000)throw Error('Write audit capacity exhausted');g.intent=null;save(state);journal(state,'github-write-confirmed',{id:intent.id,kind:intent.kind});return true;
@@ -932,7 +981,9 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       save(state);
       return true;
     }
-    if(g.snapshot.head!==decision.head||state.pending.length||!g.snapshot.checks?.successful){waitFor(state,pendingRequirements(state)||'Fresh review of published head');state.accepted=null;state.next='review';save(state);return false;}
+    // GitHub starts the missing checks only after this. They have to pass before the next review can lead to a merge.
+    const readyFirst=state.brief.actions.includes('merge')&&!!g.snapshot.checks?.afterDraft;
+    if(g.snapshot.head!==decision.head||state.pending.length||!g.snapshot.checks?.successful&&!readyFirst){waitFor(state,pendingRequirements(state)||'Fresh review of published head');state.accepted=null;state.next='review';save(state);return false;}
     if(before!==g.fingerprint){state.accepted=null;state.next='review';save(state);return false;}
     if(g.draftsUnavailable && normalizeBody(g.snapshot.body).startsWith(workNotice+'\n\n') &&
         g.writes.some(w=>w.kind==='draft-pr' && w.payload.ordinary && w.outcome==='confirmed')){
@@ -955,10 +1006,18 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     g.review={head:decision.head,revision:state.revision,coordinator:state.coordinator,fingerprint:g.fingerprint,contentHash:digest([g.snapshot.title,g.snapshot.body]),checkGeneration:g.snapshot.checks.generation,feedbackGeneration:g.snapshot.feedbackGeneration,completeIssue:decision.completeIssue===true,at:new Date().toISOString()};state.accepted={...state.accepted,github:g.review};save(state);
     if(!state.brief.actions.includes('merge')){state.status='completed';save(state);return true;}
     if(g.snapshot.draft){
-      await write(state,'ready',{head:decision.head},()=>api('POST','graphql',{query:'mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{id isDraft}}}',variables:{id:g.snapshot.nodeId}}));
+      const seen=Math.max(0,...g.snapshot.checks.actions.map(run=>run.id));
+      await write(state,'ready',{head:decision.head,seen},()=>api('POST','graphql',{query:'mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{id isDraft}}}',variables:{id:g.snapshot.nodeId}}));
       // Readiness can enqueue work after the mutation returns. Give those
       // events a refresh cycle before considering a conditional run absent.
-      if(g.snapshot.checks.required.some(check=>check.conditional)){
+      if(readyFirst){
+        state.accepted=g.review=null;state.next='review';
+        g.snapshot.draft=false;
+        waitFor(state,pendingRequirements(state));
+        save(state);
+        return false;
+      }
+      if(g.snapshot.checks.required.some(check=>check.conditional)||draftWorkflows(state).some(row=>row.ready)){
         waitFor(state,'Recheck conditional jobs after marking the PR ready');
         save(state);
         return false;
@@ -966,22 +1025,62 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     }
     return finish(state,{role});
   }
+  // Files of workflows that start when a draft is marked ready, and whose run has not appeared yet.
+  async function lateWorkflows(state) {
+    const g=state.github,{actions}=g.snapshot.checks;
+    const ready=g.writes.findLast(row=>row.kind==='ready'&&row.outcome==='confirmed'&&row.payload.head===g.snapshot.head);
+    if(!ready || now()-Date.parse(ready.confirmedAt)>=READY_WAIT) return [];
+    const files=draftWorkflows(state).filter(row=>row.ready&&!actions.some(run=>run.file===row.file&&run.event==='pull_request'&&run.id>(ready.payload.seen||0))).map(row=>row.file);
+    if(!files.length) return files;
+    const off=await switchedOff(base(state));
+    return files.filter(file=>!off.has(file));
+  }
+  // The merge is done, and only the checks are others than in the review. All of them have to pass before the workflow ends.
+  function judgeLateChecks(state,reviewable) {
+    const g=state.github,failed=failedChecks(g.snapshot,g.repository);
+    g.lateChecks=true;
+    state.accepted=g.review=null;
+    delete state.error;
+    if(!failed.length) {
+      delete g.completion;
+      const open=pendingRequirements(state);
+      waitFor(state,g.snapshot.checks?.unstarted?open:'Pull request #'+g.pr+' is merged. CX still waits for checks that were not finished: '+open);
+      save(state);return false;
+    }
+    const what='Pull request #'+g.pr+' is merged, but these checks did not pass afterwards: '+failed.slice(0,8).join(', ')+'.';
+    state.status='blocked';
+    state.error=what+' If it was only by chance, start them again on GitHub and resume this workflow when they have passed. If the change needs a correction, open a new issue for it.'+
+      (reviewable?' Should CX close issue #'+g.issue+' as it is?':closesIssue(state)?' CX has not closed issue #'+g.issue+'. Close it yourself if it is complete as it is.':'');
+    if(reviewable) { g.completion={reason:what,asked:true};state.onlyOwner=true; }
+    save(state);return false;
+  }
+  // The owner has answered, for example after starting a job again. What runs now has to end before anybody decides.
+  async function awaitLateChecks(state) {
+    await reconcile(state);
+    if(state.github.snapshot.checks?.successful || failedChecks(state.github.snapshot,state.github.repository).length) return false;
+    judgeLateChecks(state,true);
+    return true;
+  }
   async function completeMerge(state,review) {
     const g=state.github;
     // Confirmation is durable even if a subsequent PR read still says open.
     const unchanged=review.revision===state.revision && review.head===git(state.worktree,['rev-parse','HEAD']) &&
-      matchesReview(state,review,g.snapshot);
+      sameButChecks(state,review,g.snapshot);
     if(unchanged) state.pending=state.pending.filter(({event})=>
-      event.event!=='metadata' || !matchesReview(state,review,event.data));
-    const reviewable=!!state.preset && closesIssue(state) && !state.cancelRequested;
-    if(!unchanged || state.pending.length) {
-      // New comments or checks: somebody looks at them before the issue is closed.
-      if(reviewable && !g.completion) {
-        g.completion={reason:'New comments, checks or a new brief arrived with the merge'};
+      event.event!=='metadata' || !sameButChecks(state,review,event.data));
+    const reviewable=!!state.preset && closesIssue(state) && !state.cancelRequested, changed=!unchanged || state.pending.length>0;
+    // Comments wait until the checks are done, so that one look is enough.
+    if(!g.snapshot.checks?.successful && !state.cancelRequested && (!changed || reviewable)) return judgeLateChecks(state,reviewable);
+    if(changed) {
+      // New comments: somebody looks at them before the issue is closed.
+      if(reviewable && (!g.completion || g.lateChecks)) {
+        delete g.lateChecks;
+        g.completion={reason:'New comments or a new brief arrived with the merge'};
         state.accepted=null;state.status='ready';state.next='review';save(state);return false;
       }
       state.status='blocked';state.error=mergeBlocked;save(state);return false;
     }
+    if(g.lateChecks) { delete g.lateChecks;delete g.completion; }
     if(reviewable && !review.completeIssue) {
       g.completion ||= {reason:'The review before the merge did not confirm the whole issue'};
       state.accepted=null;state.status='ready';state.next='review';save(state);return false;
@@ -1006,6 +1105,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     if(!unconfirmedMerge(state) || decision.head!==head || decision.completeIssue!==true) throw Error('Missing confirmed merge review');
     g.completion={...g.completion,confirmed:true,head,revision:state.revision,coordinator:state.coordinator,at:new Date().toISOString()};
     delete g.completion.asked;
+    delete g.lateChecks;
     state.accepted={head,revision:state.revision,coordinator:state.coordinator,at:g.completion.at};
     save(state);
     await closeIssue(state,{head:g.merge.head,completeIssue:true});
@@ -1046,7 +1146,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       delete state.error;state.status='completed';save(state);return true;
     }
     if(!fullSha(g?.merge?.commit)||g.merge.pr!==g.pr||g.intent||!review||review.head!==g.merge.head||write.payload.head!==review.head) return false;
-    if(unconfirmedMerge(state)) return false;
+    if(unconfirmedMerge(state) && !(g.lateChecks && state.status==='waiting')) return false;
     requireAction(state,'merge');
     await reconcile(state);
     return completeMerge(state,review);
@@ -1079,6 +1179,13 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
         behind:'GitHub reports behind. Verify base ancestry and refresh mergeability'
       }[mergeable]||'GitHub is calculating PR mergeability');
       waitFor(state,reason);
+      save(state);
+      return false;
+    }
+    const late=await lateWorkflows(state);
+    if(late.length){
+      delete g.mergeRequest;
+      waitFor(state,'Jobs that start now that the PR is ready: '+late.join(', '));
       save(state);
       return false;
     }
@@ -1142,6 +1249,6 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const issue=await api('GET',base(state)+'/issues/'+g.issue);if(issue.state==='closed')return;
     await write(state,'close-issue',{issue:g.issue,head:review.head},()=>api('PATCH',base(state)+'/issues/'+g.issue,{state:'closed'}));
   }
-  return {initialize,feedback,resumeClosure,finishMerged,confirmCompletion,settledOutside,closedAlready,neverArrived,runAgain,lookForMachines,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
+  return {initialize,switchedOff,feedback,resumeClosure,finishMerged,awaitLateChecks,confirmCompletion,settledOutside,closedAlready,neverArrived,runAgain,lookForMachines,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
 }
 module.exports={publicReason,ghReason,retryTime,NO_LOGIN,hasLogin,anonymous,anonymousError,closesIssue,unconfirmedMerge,incomplete,closesOthers,maintainerComment,feedbackText,feedbackLocation,matchesCheck,githubTransport,closureReview,waitFor,pendingRequirements,closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError,temporary};

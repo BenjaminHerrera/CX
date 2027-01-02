@@ -142,8 +142,19 @@ GitHub enforces restrictions. CX applies its checks to its own merges.
   to supply a replacement list. GitHub's own requirements always apply.
 - **Every Actions run that starts on the PR's latest commit has to succeed**,
   including optional ones. CX treats a skipped run as never started only
-  when every job in it was skipped and listed as conditional. GitHub-required
-  jobs always have to pass. CX checks again after marking a draft ready.
+  when every job in it was skipped and has a condition. GitHub-required
+  jobs always have to pass.
+- **Jobs that do not run on drafts are fine.** CX reviews the draft, marks it
+  ready, and waits for these jobs before it merges. If your jobs have
+  `if: github.event.pull_request.draft == false`, add `ready_for_review` to the
+  `types` of `pull_request`, together with `opened`, `synchronize` and `reopened`.
+  Otherwise GitHub does not start them. CX then merges without them, or asks you to
+  close the pull request and open it again if GitHub requires them.
+- **A workflow that is switched off in the Actions tab** holds nothing up. The
+  plan names it. If GitHub requires one of its checks, CX still waits for it.
+  Then switch the workflow on, or remove the rule.
+- **A job can start so late that CX has merged already.** CX then waits for it before
+  it closes the issue. If it fails, CX tells you what to do. See [Questions and Stops](WORKFLOWS-REFERENCE.md#questions-and-stops).
 - **Allow merge commits.** CX uses no other merge method for issues.
 - **Required approvals** have to come from another person. CX waits for them.
 - **Merge queues are not supported.** CX stops before merging. Use `--no-merge`
@@ -644,6 +655,9 @@ goes on from there:
 
 - **`was closed on GitHub without a merge`** Open the pull request again, or cancel the issue.
 - **`has a merge queue`** or **`closes another issue`** Merge the pull request on GitHub.
+- **`these checks did not pass afterwards`** The pull request is merged already. Start the
+  checks again if they failed only by chance. If the change needs a correction, open a new
+  issue for it. Then answer whether CX should close this issue.
 
 **Is the issue complete?** CX closes an issue after the merge, so the last review has to confirm
 that every requirement is met. If it does not, CX asks before it merges anything, and issues

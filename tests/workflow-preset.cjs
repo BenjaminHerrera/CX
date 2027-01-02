@@ -586,9 +586,10 @@ jobs:
     assert(summary.includes('unit (chain.yml, only if it runs: needs changes)'));
     assert(summary.includes('package (chain.yml, only if it runs: needs unit)'));
     const reusable='on: pull_request\njobs:\n  call:\n    uses: ./.github/workflows/reuse.yml';
-    const call=await discoverJobs([[file,reusable]],'trunk',{
+    const reuse='.github/workflows/reuse.yml',texts={[file]:reusable,[reuse]:'on: workflow_call\njobs:\n  test: {}'};
+    const call=await discoverJobs(Object.entries(texts),'trunk',{
       api:async(method,url)=>url.includes('/contents/') ?
-        {sha:execFileSync('git',['hash-object','--stdin'],{input:reusable,encoding:'utf8'}).trim()} :
+        {sha:execFileSync('git',['hash-object','--stdin'],{input:texts[url.includes(reuse)?reuse:file],encoding:'utf8'}).trim()} :
         {workflow_runs:[{id:45,path:file,event:'pull_request',conclusion:'success',head_sha:head,pull_requests:[]}]},
       list:async()=>[{run_id:45,name:'call / Test'}]
     },'/repos/org/example');
@@ -1003,9 +1004,9 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         Object.assign(waiting.preset,{rounds:1,plan:{sources:{}}});
         const checks={required:[],successful:false};
         const backend={publishRound:async()=>({checks,feedbackGeneration:'initial'}),postReview:async()=>{}};
-        const roles=[];
-        const turn=async(state,role)=>{
-          roles.push(role);
+        const roles=[],contexts=[];
+        const turn=async(state,role,context)=>{
+          roles.push(role);contexts.push(context);
           if(role==='reviewer'){
             runtime.recordBashDenial(state,role,{permission_denials:[{tool_name:'Bash'}]});
             return {head:implementation,summary:'Reviewed',notes:[],findings:[]};
@@ -1043,6 +1044,17 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         backend.publishRound=async()=>({checks,feedbackGeneration:'late feedback'});
         assert.equal((await review()).action,'wait');
         assert.deepEqual(roles,['reviewer','acceptance','reviewer']);
+        // GitHub starts the missing checks only after the draft. The last review comes first, and hears why they are missing.
+        const may=waiting.brief.actions;
+        for(const actions of [may.filter(action=>action!=='merge'),[...new Set([...may,'merge'])]]){
+          checks.afterDraft=['unit'];
+          waiting.brief.actions=actions;
+          assert.equal((await review()).action,actions.includes('merge')?'blocked':'wait');
+        }
+        assert.deepEqual(roles,['reviewer','acceptance','reviewer','acceptance']);
+        assert.match(contexts.at(-1).afterDraft,/no finding.*asks you again before it merges/);
+        waiting.brief.actions=may;
+        delete checks.afterDraft;
         const updated = git('commit-tree',child.base+'^{tree}','-p',child.base,'-m','Merged');
         Object.assign(child,{status:'waiting',implemented:true,checks:[{head:implementation}],accepted:{head:implementation}});
         Object.assign(child.github,{pr:100,snapshot:{state:'open',base:updated},review:{head:implementation},mergeRequest:{}});

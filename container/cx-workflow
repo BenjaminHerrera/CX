@@ -2415,7 +2415,7 @@ function failedRequired(progress, ci, most = TIERS.standard.sameCheck) {
   const never = new Set((ci.unstarted || []).flatMap(row => row.jobs)), idle = new Set((ci.unstarted || []).map(row => row.run));
   for (const check of ci.required) {
     const {context, appId} = check;
-    const rows = ci.observations.filter(row => matchesCheck(check, row));
+    const rows = ci.observations.filter(row => matchesCheck(check, row) && !row.notStarted);
     if (!appId) rows.push(...ci.statuses.filter(row => row.name === context));
     for (const row of rows) {
       if (never.has(row.id)) continue;
@@ -2649,6 +2649,7 @@ async function reviewIssue(state, backend, head, signal, turn = ask) {
     issue, ...(state.reviewNote && {note: state.reviewNote}),
     ...(answer && {answer: answer.report}),
     ...(ci.unstarted && {neverRan: 'GitHub gave the jobs in ci.unstarted no machine, so they have tested nothing. That is no finding, and no worker can change it.'}),
+    ...(ci.afterDraft && {afterDraft: 'GitHub starts the checks in ci.afterDraft only when the pull request is no draft any more. That they are missing now is no finding. If you approve, CX marks it ready, waits for them, and asks you again before it merges.'}),
     ...(p.settlement?.revision === state.revision && {coordinator: p.settlement.text}),
     brief: state.brief, ledger: findingsFor(p), diff: 'git diff ' + base + ' ' + head};
   // CI-only refreshes can reuse a review. New feedback requires a fresh reviewer.
@@ -2685,7 +2686,7 @@ async function reviewIssue(state, backend, head, signal, turn = ask) {
   if (review.blocked || failures.length || review.failedChecks.length)
     return decision('revise','Resolve findings and check failures',
       review.body + '\n' + JSON.stringify({checks:checkSummary(state.checks), failedCI:failures}));
-  if (!ci.successful) return decision('wait','Waiting for exact-head CI');
+  if (!ci.successful && !(ci.afterDraft && state.brief.actions.includes('merge'))) return decision('wait','Waiting for exact-head CI');
   if (state.pending.length) return decision('wait','Reconcile PR feedback');
   const coverage = review.coverage;
   const covered = coverage?.full === true && typeof coverage.evidence === 'string' &&
@@ -2747,6 +2748,7 @@ async function onlyHere(state, signal, executeGit = execute) {
 async function reviewCompletion(state, backend, signal, turn = ask, executeGit = execute) {
   currentInstructions(state);
   if (await backend.closedAlready(state)) return;
+  if (state.github.lateChecks && await backend.awaitLateChecks(state)) return;
   const missing = await onlyHere(state, signal, executeGit);  // Also files that nobody has committed
   if (missing.length) {
     const {pr, issue} = state.github;
@@ -3445,7 +3447,7 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
       }});backend.initialize(state);}
     if (resumeClosure) {
       await backend.resumeClosure(state);
-      if (state.status !== 'ready') return state;
+      if (!['ready','waiting'].includes(state.status)) return state;
     }
     while (state.preset && !state.preset.posted && !stop.signal.aborted) {
       try { await prepareIssue(state, backend, stop.signal); }
@@ -3541,6 +3543,7 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
         if (retryMerge) mergePollDelay = Math.min(120000,mergePollDelay*2);
         githubDirty=false;
         if(state.github.intent?.kind==='merge'&&state.github.intent.request)await backend.finish(state,{role:'coordinator'});
+        else if(state.status==='waiting'&&state.github.lateChecks)await backend.finishMerged(state);  // Merged. Only checks are left.
         else await backend.reconcile(state);
         if (continued) {
           console.error('Continued idle issue #'+state.brief.github.issue+' ('+id+') after GitHub refresh');
@@ -3578,7 +3581,7 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
       // arrives. Check the durable end event before treating exit as failure.
       if (watchFailure && backend && !state.github.watchEnd) drain();
       checkWatcher();
-      if(state.status==='waiting' && !state.pending.length) {
+      if(state.status==='waiting' && (!state.pending.length || state.github?.lateChecks)) {
         checkWait(state);
         if(!backend&&!watcher) {state.status='waiting-for-user';break;}
         await new Promise(resolve=>{wake=resolve;const timer=setTimeout(()=>{wake=undefined;resolve();},500);timer.unref();});continue;

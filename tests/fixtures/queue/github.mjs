@@ -96,6 +96,7 @@ function rest(method, url, body) {
   if (route.endsWith('/status')) return ok({sha, state:'success', statuses:[]});
   if (route.endsWith('/statuses')) return list([]);
   if (route.endsWith('/check-runs')) { const row = run(sha); return list([{id:row.check, app:{id:15368}, ...check(row)}], 'check_runs'); }
+  if (route === '/actions/workflows') return list([{id:1, path:'.github/workflows/test.yml', state:'active'}], 'workflows');
   if (route === '/actions/runs') {
     const head = url.searchParams.get('head_sha');
     if (!head || !runs.has(head)) return list([], 'workflow_runs');
