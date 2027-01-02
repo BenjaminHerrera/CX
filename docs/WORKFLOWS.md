@@ -144,6 +144,9 @@ GitHub enforces restrictions. CX applies its checks to its own merges.
   including optional ones. CX treats a skipped run as never started only
   when every job in it was skipped and listed as conditional. GitHub-required
   jobs always have to pass. CX checks again after marking a draft ready.
+- **A workflow that is switched off in the Actions tab** holds nothing up. The
+  plan names it. If GitHub requires one of its checks, CX still waits for it.
+  Then switch the workflow on, or remove the rule.
 - **Allow merge commits.** CX uses no other merge method for issues.
 - **Required approvals** have to come from another person. CX waits for them.
 - **Merge queues are not supported.** CX stops before merging. Use `--no-merge`

@@ -430,7 +430,8 @@ function withCalled(file, texts) {
   return [...files].map(name=>[name,texts.has(name) ? blobOf(texts.get(name)) : undefined]);
 }
 
-async function discoverJobs(workflows, branch, backend, root) {
+// `off` names the files that are switched off in the Actions tab. They start no jobs, so CX waits for none.
+async function discoverJobs(workflows, branch, backend, root, off = new Set()) {
   const jobs = [], uncertainties = [], texts = new Map(workflows);
   for (const [file,text] of workflows) {
     try {
@@ -441,6 +442,10 @@ async function discoverJobs(workflows, branch, backend, root) {
       const filters = on.pull_request || {};
       if (!targetsBranch(filters,branch)) continue;
       if (!definitions || !Object.keys(definitions).length) throw Error('unrecognized jobs');
+      if (off.has(file)) {
+        uncertainties.push(file+' is switched off on GitHub, so CX does not wait for its jobs.');
+        continue;
+      }
       const conditions = Object.keys(filters).filter(key=>['paths','paths-ignore'].includes(key));
       if (Object.hasOwn(filters,'types') && !(Array.isArray(filters.types) &&
           ['opened','synchronize'].every(type=>filters.types.includes(type)))) conditions.push('types');
@@ -643,8 +648,9 @@ async function discoverIssue(args, batch = false, inherited, previous, cache) {
   if (workflows.length > 32) throw Error('Too many CI workflows to inspect');
   const host = hostDefaults(), settings = files.includes(config) ? readToml(read(config)) : {};
   const override = owner?.requiredChecks ?? settings.requiredChecks ?? host.requiredChecks;
+  const texts = workflows.map(file=>[file,read(file)]);
   const discovery = requiredChecks.length || override !== undefined ? undefined :
-    await discoverJobs(workflows.map(file=>[file,read(file)]),baseBranch,backend,root);
+    await discoverJobs(texts,baseBranch,backend,root,texts.length ? await backend.switchedOff(root) : undefined);
   const inputs = {repository, issue, baseBranch, base, title: item.title,
     platform: process.env.CX_AGENT || 'codex', offline, docs: files.includes(docs), requiredChecks,
     discovery, unavailableRules:github.unavailableRules, host, project:settings,

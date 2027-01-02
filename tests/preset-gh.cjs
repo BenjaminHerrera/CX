@@ -109,6 +109,7 @@ module.exports = function presetGh(base) {
             conclusion:failed ? 'failure' : 'success'}], 'check_runs');
     }
     if (route === '/actions/runs') return list([], 'workflow_runs');
+    if (route === '/actions/workflows') return list([{path:'.github/workflows/test.yml', state:'active'}], 'workflows');
     if (route === '/rules/branches/trunk')
         return list([{type:'required_status_checks', parameters:{required_status_checks:[{context:'unit'}]}}]);
 

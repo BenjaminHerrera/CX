@@ -28,6 +28,15 @@ function fixture({existing=true,head=a,requestMerge,checkpoint,localGit,sanitize
    if(pathname.endsWith('/status'))return response(200,{sha:world.remote,state:'success'});
    if(pathname.endsWith('/statuses'))return response(200,world.statuses||[]);
    if(pathname.endsWith('/check-runs')&&world.denied)return response(403,{});
+   if(pathname.endsWith('/actions/workflows'))return response(200,{workflows:world.workflows||[]});
+   if(world.runs){
+    // Complete runs with their jobs. GitHub shows each job as a check run with the same ID.
+    const rows=run=>run.jobs.map(job=>({...job,run_id:run.id,head_sha:world.remote}));
+    if(pathname.endsWith('/actions/runs'))return response(200,{workflow_runs:world.runs.map(({jobs,...run})=>({...run,head_sha:world.remote,run_attempt:1}))});
+    if(pathname.endsWith('/check-runs'))return response(200,{check_runs:world.runs.flatMap(rows).map(job=>({...job,app:{id:15368}}))});
+    const asked=world.runs.find(run=>pathname.endsWith('/actions/runs/'+run.id+'/jobs'));
+    if(asked)return response(200,{jobs:rows(asked)});
+   }
    if(pathname.endsWith('/annotations'))return response(200,world.annotations||[]);
    if(pathname.endsWith('/actions/runs/50'))return response(200,{id:50,run_attempt:world.attempt,status:'completed'});
    if(pathname.endsWith('/actions/runs/51/jobs'))return response(200,{jobs:[{id:201,name:'ci',head_sha:world.remote,run_id:51,status:'completed',conclusion:'success'}]});
@@ -1198,7 +1207,43 @@ jobs:
  assert(await f.approve());
  assert(f.world.merged);
 });
-const ciFile='.github/workflows/ci.yml';
+// Runs of GitHub Actions with their jobs, as in {ci:'success'}. A job without a result still runs.
+const workflowRun=(id,file,jobs,event='pull_request')=>{
+ const ends=Object.values(jobs),open=ends.includes(null);
+ return {id,workflow_id:file.length,path:file,event,status:open?'in_progress':'completed',
+  conclusion:open?null:ends.every(end=>end==='skipped')?'skipped':ends.includes('failure')?'failure':'success',
+  jobs:Object.entries(jobs).map(([name,conclusion],n)=>({id:id*10+n,name,status:conclusion?'completed':'in_progress',conclusion}))};
+};
+const ciFile='.github/workflows/ci.yml',lintFile='.github/workflows/lint.yml';
+await test('CX does not wait for a workflow that is switched off on GitHub, unless GitHub requires its check',async()=>{
+ const nightly='.github/workflows/nightly.yml';
+ const make=(change={},names=['ci','deep'])=>{
+  const f=fixture();
+  f.state.brief.github.requiredChecks=names;
+  f.state.preset={plan:{discovery:{jobs:[{file:ciFile,names:names.slice(0,1)},{file:nightly,names:names.slice(-1)}]}}};
+  Object.assign(f.world,{free:true,runs:[workflowRun(50,ciFile,{[names[0]]:'success'})],workflows:[{path:ciFile,state:'active'},{path:nightly,state:'disabled_manually'}]},change);
+  return f;
+ };
+ const missing=async f=>{const {checks}=await f.backend.reconcile(f.state);f.consume();return [checks.successful,checks.missing.map(check=>check.file||check.context)];};
+ for(const state of ['disabled_manually','disabled_inactivity']){
+  const f=make({workflows:[{path:nightly,state}]});
+  for(let n=0;n<2;n++)assert.deepEqual(await missing(f),[true,[]]);
+  assert.deepEqual(f.world.events.filter(row=>row.kind==='workflow-switched-off').map(row=>row.data.files),[[nightly]],'It is said once');
+  assert(await f.approve());assert(f.world.merged);
+ }
+ for(const [label,change] of [['active',{workflows:[{path:nightly,state:'active'}]}],['another state',{workflows:[{path:nightly,state:'deleted'}]}],
+  ['not listed',{workflows:[]}],['refused',{fail:{path:'/actions/workflows',status:403}}],
+  ['a run that failed before',{runs:[workflowRun(50,ciFile,{ci:'success'}),workflowRun(51,nightly,{deep:'failure'})]}]]){
+  const f=make(change);
+  assert.deepEqual(await missing(f),[false,[nightly]],label);
+  assert.equal(await f.approve(),false);assert(!f.world.merged,label);
+ }
+ await assert.rejects(missing(make({fail:{path:'/actions/workflows',status:502}})),/502/);
+ // GitHub requires the check by its name.
+ const f=make({free:false,requiredApp:15368,runs:[workflowRun(50,ciFile,{build:'success'})]},['build','ci']);
+ assert.deepEqual(await missing(f),[false,['ci']]);
+ assert.equal(await f.approve(),false);assert(!f.world.merged);
+});
 await test('job names are only learned from a run with the same called workflows',async()=>{
  const call='.github/workflows/call.yml',deep='.github/workflows/deep.yml',sha=text=>require('node:child_process').execFileSync('git',['hash-object','--stdin'],{input:text,encoding:'utf8'}).trim();
  const texts={[ciFile]:'on: pull_request\njobs:\n  call:\n    uses: ./.github/workflows/call.yml',[call]:"on: workflow_call\njobs:\n  a: {uses: './.github/workflows/deep.yml'}",[deep]:'on: workflow_call\njobs:\n  b: {}'};
@@ -1214,6 +1259,9 @@ await test('job names are only learned from a run with the same called workflows
   const {jobs,uncertainties}=await discover(earlier);
   assert.deepEqual(jobs[0].names,[],JSON.stringify(earlier));assert.match(uncertainties[0],/ci\.yml call has unresolved reusable workflow names/);
  }
+ // A file that is switched off gives no names, and the plan says so.
+ const {jobs,uncertainties}=await require('../container/cx-workflow-issue.cjs').discoverJobs([[ciFile,'on: pull_request\njobs:\n  ci: {}'],[lintFile,'on: pull_request\njobs:\n  lint: {}']],'main',undefined,'',new Set([lintFile]));
+ assert.deepEqual([jobs.map(job=>job.names),uncertainties],[[['ci']],[lintFile+' is switched off on GitHub, so CX does not wait for its jobs.']]);
 });
 for(const stopAt of ['review','complete'])for(const loseEdit of [false,true])
  await test('remove ordinary PR notice once at '+stopAt+', lost edit='+loseEdit,async()=>{

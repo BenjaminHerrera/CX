@@ -317,6 +317,7 @@ const REQUEST_CLASSES=[
   [/\/commits\/[^/]+\/status(?:es)?$/,'commit-status','Commit statuses: read'],
   [/\/commits\/[^/]+\/check-runs$/,'check-runs','a classic token with repo scope or gh OAuth login; fine-grained tokens cannot call the Checks API'],
   [/\/actions\/runs\/\d+\/jobs$/,'actions-jobs','Actions: read'],
+  [/\/actions\/workflows$/,'actions-workflows','Actions: read'],
   [/\/actions\/(?:workflows\/[^/]+\/)?runs$/,'actions-runs','Actions: read'],
   [/\/contents\//,'workflow-file','Contents: read'],
   [/\/git\/refs?\//,'git-ref','Contents: read'],
@@ -444,6 +445,11 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     });
     return [...new Map([...resolved,...legacy,...active].map(c=>[JSON.stringify(c),c])).values()].sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
   }
+  // The files of the workflows that somebody has switched off in the Actions tab. Without a clear answer, none counts as switched off.
+  async function switchedOff(root){
+    const rows=await list(root+'/actions/workflows','workflows').catch(error=>{if([403,404].includes(error.status)&&!error.rateLimited)return [];throw error;});
+    return new Set(rows.filter(row=>['disabled_manually','disabled_inactivity'].includes(row.state)).map(row=>row.path));
+  }
   function latestActions(head,runs,fallback,required){
     const latest=new Map();
     for(const run of runs){
@@ -528,6 +534,15 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     try{
       const runs=await list(root+'/actions/runs?head_sha='+head,'workflow_runs');
       actions=latestActions(head,runs,source==='actions',required);
+      // Without a run, a job of this list may never come. Checks that GitHub itself requires name no file, so they always stay.
+      const silent=required.filter(check=>check.file&&!check.conditional&&!actions.some(run=>run.file===check.file&&run.event==='pull_request'));
+      const off=silent.length?await switchedOff(root):new Set();
+      required=required.filter(check=>!silent.includes(check)||!off.has(check.file));
+      const files=[...new Set(silent.map(check=>check.file))].filter(file=>off.has(file)&&!state.github.switchedOff?.includes(file));
+      if(files.length){
+        state.github.switchedOff=[...state.github.switchedOff||[],...files];
+        journal(state,'workflow-switched-off',{files,message:'Switched off on GitHub, so CX does not wait for its jobs'});
+      }
       if(required.length){
         const {jobs,started}=await actionsJobs(root,head,actions,required,source==='actions');
         actions=started;
@@ -1142,6 +1157,6 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const issue=await api('GET',base(state)+'/issues/'+g.issue);if(issue.state==='closed')return;
     await write(state,'close-issue',{issue:g.issue,head:review.head},()=>api('PATCH',base(state)+'/issues/'+g.issue,{state:'closed'}));
   }
-  return {initialize,feedback,resumeClosure,finishMerged,confirmCompletion,settledOutside,closedAlready,neverArrived,runAgain,lookForMachines,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
+  return {initialize,switchedOff,feedback,resumeClosure,finishMerged,confirmCompletion,settledOutside,closedAlready,neverArrived,runAgain,lookForMachines,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
 }
 module.exports={publicReason,ghReason,retryTime,NO_LOGIN,hasLogin,anonymous,anonymousError,closesIssue,unconfirmedMerge,incomplete,closesOthers,maintainerComment,feedbackText,feedbackLocation,matchesCheck,githubTransport,closureReview,waitFor,pendingRequirements,closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError,temporary};

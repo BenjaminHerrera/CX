@@ -736,6 +736,11 @@ conditional. GitHub-required jobs remain mandatory. CX checks for newly
 started jobs after marking a draft ready. `waitReason` names outstanding
 checks. A failed job goes back to the implementer for correction.
 
+**Workflows that are switched off.** If a discovered job has no run, CX asks GitHub
+whether its workflow is switched off, and then no longer waits for it. The journal
+has one `workflow-switched-off` entry for each file. Checks that GitHub or your
+`requiredChecks` name stay required.
+
 CX stops on unreadable branch rules unless GitHub explicitly says the plan
 or repository visibility prevents their use. The issue plan identifies those
 limits. If GitHub rejects drafts as unavailable, CX opens an ordinary PR
@@ -795,7 +800,7 @@ These are the names that GitHub uses for fine-grained tokens:
 | | Classic protection, if the branch is protected | Administration: read |
 | | Commit statuses | Commit statuses: read |
 | | Check runs | Not available to fine-grained tokens in private repositories |
-| | Actions runs and jobs | Actions: read |
+| | Actions workflows, runs and jobs | Actions: read |
 | | PRs, reviews and review comments | Pull requests: read |
 | | Issue and its comments | Issues: read |
 | Plan and review comments | Comment on the issue or PR | Issues: write |
