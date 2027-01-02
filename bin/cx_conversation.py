@@ -343,6 +343,7 @@ class Driver:
         self.ownership = asyncio.Lock()
         self.released = False
         self.asks = {}
+        self.known_settings = None  # Model settings that change_model compares with the assistant itself
         self.errors = collections.deque(maxlen=20)
         self.tasks = []
         self.last_used = time.monotonic()

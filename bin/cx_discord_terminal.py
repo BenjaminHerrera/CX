@@ -165,9 +165,14 @@ def effort_picker(lines):
 
 
 class Picker:
-    """Claude Code 2.1.358. Never send Enter in a settings picker."""
-    def __init__(self, request, draft):
-        self.request, self.draft = request, draft
+    """Claude Code 2.1.358. Never send Enter in a settings picker.
+
+    Each picker leaves a line in the terminal. levels: what /effort has shown
+    for a model before, so that it is not opened just to read this again.
+    """
+    def __init__(self, request, draft, levels):
+        self.request, self.draft, self.levels = request, draft, levels
+        self.changed = False
         self.command, self.step = '/model', 'empty'
         self.expected = None
         self.committed = False
@@ -201,6 +206,7 @@ class Picker:
                     self.result.update(models=models, model=current, effort=level)
                     if self.request and (self.request['current'] != current or self.request['models'] != models
                                          or self.request['level'] != level):
+                        self.changed = True
                         raise Changed()
                 elif (models != self.result['models'] or items != self.order
                       or current != self.result['model'] or selected != self.expected):
@@ -265,6 +271,10 @@ class Picker:
             if len(last) != 2 or not last[1].lstrip(' ⎿').startswith(expected):
                 raise Changed()
         if self.command == '/model' and self.result['effort']:
+            known = self.levels.get(self.result['model'], [])
+            if self.result['effort'] in known and not self.request.get('effort'):
+                self.result['levels'] = known
+                return
             self.command, self.step, self.expected = '/effort', 'empty', None
             if self.draft:
                 return stash
@@ -352,7 +362,7 @@ class Delivery:
                     path.unlink()
                     state['picker'] = dict(client=request['client'])
                 return
-            self.picker = Picker(request['picker'], frame[0])
+            self.picker = Picker(request['picker'], frame[0], request.get('levels') or {})
         elif not frame or (frame[0] and frame[1]):
             if not bridge.menu.opened and not bridge.help.opened:
                 path.with_suffix('.waiting').touch(mode=0o600)
@@ -423,7 +433,7 @@ class Delivery:
                 if self.picker.step == 'dismissed':
                     reply['dismissed'] = True
                 elif self.picker.step == 'cancelled':
-                    reply['uncertain'] = self.picker.committed
+                    reply.update(uncertain=self.picker.committed, changed=self.picker.changed)
                 else:
                     reply['result'] = self.picker.result
                 state['picker'] = reply

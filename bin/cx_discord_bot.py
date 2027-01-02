@@ -3931,7 +3931,8 @@ class Bot:
                 if talk.joined:
                     await driver.verify()
                 try:
-                    settings = await driver.model_settings()
+                    # Each look into an open Claude Code session leaves lines in the terminal.
+                    settings = value and driver.known_settings or await driver.model_settings()
                     page = 0
                     confirmed = False
                     if value:

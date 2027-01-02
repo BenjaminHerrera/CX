@@ -214,6 +214,7 @@ bot restarts and switches between devices. Account defaults stay the same.
 An open Codex terminal can share changes during a reply. In an open Claude
 Code terminal, wait for the reply to finish and close any dialogs first.
 CX uses the terminal's session-only pickers, so you may see fewer models.
+Each picker leaves a line in the terminal, so CX opens as few as it can.
 It temporarily stashes a draft while using the pickers. If Claude asks to
 reread the conversation for the selected model, CX confirms the switch and
 warns you that the next reply will take longer and use more tokens. CX cancels

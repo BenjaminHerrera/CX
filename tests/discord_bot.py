@@ -2400,7 +2400,7 @@ class ClaudePicker(ClaudeTerminal):
                 assert not self.broken
                 if self.picker == '/model':
                     self.model = self.selected
-                    name = {self.default: 'Opus 5.6 (default)', 'Fable': 'Fable 5.2'}.get(self.model, self.model)
+                    name = {self.default: 'Opus 5.6 (default)', 'Opus': 'Opus 5.6', 'Fable': 'Fable 5.2'}.get(self.model, self.model)
                     self.output = f'❯ /model ⎿ Set model to {name} for this session only'
                 else:
                     self.effort = self.selected
@@ -3872,6 +3872,38 @@ class Handover(Case):
             await asyncio.sleep(.01)
         self.assertEqual((term.draft, term.stashed, term.picker), (left, '', ''))
         return await job
+
+    async def test_model_terminal_opens_few_pickers(self):
+        await self.shared_claude()
+        term = ClaudePicker(self.data, self.plugin, self.ONE)
+
+        async def select(*args):
+            before = [term.writes.count(command) for command in (b'/model', b'/effort')]
+            card = await self.picker_card(term, *args)
+            return card, tuple(term.writes.count(command) - count for command, count in zip((b'/model', b'/effort'), before))
+
+        card, opened = await select()
+        self.assertEqual(opened, (1, 1))  # Only /effort knows the levels of a model.
+        card, opened = await select(card, 0, 2)
+        self.assertIn('Fable', card['content'])
+        self.assertEqual(opened, (1, 1))
+        card, opened = await select(card, 0, 1)
+        self.assertIn('Opus', card['content'])
+        self.assertEqual(opened, (1, 0))
+        self.assertEqual([item['label'] for item in card['components'][1]['components'][0]['options']], ['low', 'high'])
+        card, opened = await select(card, 1, 0)
+        self.assertIn('Effort · low', card['content'])
+        self.assertEqual((opened, term.effort), ((1, 1), 'low'))
+        self.assertEqual((await select())[1], (1, 0))
+        # Somebody has changed it on the computer since then.
+        term.model = 'Fable'
+        refused, opened = await select(card, 0, 0)
+        self.assertIn('Settings changed. Reopen /model', refused['content'])
+        self.assertEqual((opened, term.model), ((1, 0), 'Fable'))
+        self.assertIn('Fable', (await select())[0]['content'])
+        # A terminal that CX has not updated yet does not know these levels.
+        with mock.patch.object(module.sessions.terminal.Picker, '__init__', lambda picker, request, draft, levels, start=module.sessions.terminal.Picker.__init__: start(picker, request, draft, {})):
+            self.assertEqual((await select())[1], (1, 1))
 
     async def test_model_terminal_unknown_rows(self):
         await self.shared_claude()

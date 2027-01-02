@@ -266,6 +266,7 @@ class OpenClaude(Joined, ClaudeDriver):
         self.words = []
         self.window, self.trailing = None, False
         self.mine, self.told = mine, False
+        self.levels = {}  # By model, as /effort has shown them in this terminal
         self.owner = uuid.uuid4().hex
         self.turn = self.client = self.pending = None
         self.queue = collections.deque()
@@ -593,8 +594,8 @@ class OpenClaude(Joined, ClaudeDriver):
         self._check(state)
         if state['turn'] or state['asks'] or self.path.exists():
             raise DriverError(refusal)
-        client = str(uuid.uuid4())
-        self._write(self.path, client=client, picker=target, text='', images=[])
+        client, self.known_settings = str(uuid.uuid4()), None
+        self._write(self.path, client=client, picker=target, levels=self.levels, text='', images=[])
         try:
             deadline = time.monotonic() + terminal.DELIVERY_TIMEOUT + 3
             while self.alive and time.monotonic() < deadline:
@@ -607,6 +608,8 @@ class OpenClaude(Joined, ClaudeDriver):
                         break
                     if response.get('dismissed'):
                         raise DriverError('CX cancelled an unexpected Claude question, so nothing changed.')
+                    if response.get('changed'):
+                        raise DriverError('Settings changed. Reopen /model for the latest choices.')
                     if 'result' not in response:
                         raise DriverError(refusal)
                     result = response['result']
@@ -619,7 +622,9 @@ class OpenClaude(Joined, ClaudeDriver):
                         break
                     self.switch_warning = result.get('switch_warning', False)
                     self.displayed_models, self.selected, self.level = result['models'], model, effort
-                    return choices, model, effort
+                    self.levels[model] = result['levels']
+                    self.known_settings = choices, model, effort
+                    return self.known_settings
             if self._withdraw(self.path) == client or not target:
                 raise DriverError(refusal)
             raise DriverError('Claude did not confirm the change, so check /model on the computer.')
