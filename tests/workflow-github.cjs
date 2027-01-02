@@ -5,6 +5,8 @@ delete process.env.CX_WORKFLOW_PROJECTION_DIR; delete process.env.CX_WORKFLOW_CO
 const assert=require('node:assert/strict');
 const {createBackend,validateGitHub,parseResponse,ghTransport,closingReferences,closesOthers,pendingRequirements}=require('../container/cx-workflow-github.cjs');
 const {randomUUID}=require('node:crypto');
+// Only for a step that hangs. Every wait here ends with a state that the test can see, however busy the computer is.
+const HANG=180000;
 const a='a'.repeat(40),b='b'.repeat(40),c='c'.repeat(40),uuid='11111111-1111-1111-1111-111111111111';
 function fixture({existing=true,head=a,requestMerge,checkpoint,localGit,sanitizeFeedback,options={}}={}){
  const state={id:randomUUID(),revision:1,base:b,coordinator:uuid,active:{phase:'review'},worktree:'/fixture',implemented:true,pending:[],seen:[],checks:[],brief:{actions:['implement','check','push','draft-pr','merge'],github:{repository:'owner/repo',branch:'feature/task',baseBranch:'main',pr:existing?7:undefined,issue:25,title:'Fix the Parser',body:'Refs #25',requiredChecks:[{context:'ci',appId:10}]}}};
@@ -110,7 +112,8 @@ async function remoteTransport(cli,args){
  if(cli==='codex'){
   const state=read();assert(input.includes('role coordinator.'),'No real or fake implementation dispatch is expected');
   fixtureAppend(config.native,{args,input,id:state.coordinator});
-  if(config.kind==='review')await new Promise(resolve=>setTimeout(resolve,10000));
+  // The review lasts until the test lets it end.
+  if(config.kind==='review')for(const end=Date.now()+HANG;!fs.existsSync(path.join(config.control,'answer'));await new Promise(resolve=>setTimeout(resolve,10)))assert(Date.now()<end,'Nobody ended the review');
   console.log(JSON.stringify({type:'thread.started',thread_id:state.coordinator}));
   console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({action:fs.existsSync(path.join(config.control,'wait'))?'wait':'approve',head:config.head,summary:'Synthetic exact-head review',feedback:'',completeIssue:config.kind==='close-issue'})}}));return;
  }
@@ -130,7 +133,7 @@ async function remoteTransport(cli,args){
  if(kind){
   f.world.saves=[];f.world.requests=[];fixtureAtomic(config.world,f.world);
   fixtureAtomic(path.join(config.control,kind+'.effect'),{pid:process.pid,intent:state.github.intent.id});
-  if(config.boundary==='effect'&&kind===config.kind){const deadline=Date.now()+10000;while(!fs.existsSync(path.join(config.control,'release'))){assert(Date.now()<deadline,'Effect barrier timed out');await new Promise(resolve=>setTimeout(resolve,10));}}
+  if(config.boundary==='effect'&&kind===config.kind){const deadline=Date.now()+HANG;while(!fs.existsSync(path.join(config.control,'release'))){assert(Date.now()<deadline,'Effect barrier timed out');await new Promise(resolve=>setTimeout(resolve,10));}}
  }
  if(cli==='git'){process.stdout.write('fixture pushed\n');return;}
  printGh(args,result);
@@ -141,10 +144,12 @@ async function remoteCrashFixture(kind,boundary,options={}){
  const repo=path.join(dir,'repo'),home=path.join(dir,'state'),bin=path.join(dir,'bin'),control=path.join(dir,'control');for(const name of [repo,home,bin,control])fs.mkdirSync(name,{mode:0o700});
  const realGit=process.env.PATH.split(path.delimiter).map(directory=>path.join(directory,'git')).find(file=>{try{fs.accessSync(file,fs.constants.X_OK);return fs.statSync(file).isFile();}catch{return false;}});assert(realGit);
  const git=args=>{const result=spawnSync(realGit,['-C',repo,...args],{encoding:'utf8'});assert.equal(result.status,0,result.stderr);return result.stdout.trim();};
- let supervisor,supervisorExit,config,state;
+ let supervisor,supervisorExit,config,state,failure;
  const read=()=>JSON.parse(fs.readFileSync(config.stateFile));
  const lines=file=>fs.existsSync(file)?fs.readFileSync(file,'utf8').split('\n').slice(0,-1).filter(Boolean).map(JSON.parse):[];
- async function waitFor(predicate,label,timeout=60000){const deadline=Date.now()+timeout;while(!predicate()){assert(Date.now()<deadline,'Timed out '+kind+'/'+boundary+': '+label);await new Promise(resolve=>setTimeout(resolve,10));}}
+ // A run that has ended with an error is the reason why its state never comes.
+ const fail=error=>{failure||=error;};
+ async function waitFor(predicate,label){const deadline=Date.now()+HANG;while(!predicate()){if(failure)throw failure;assert(Date.now()<deadline,'Timed out '+kind+'/'+boundary+': '+label);await new Promise(resolve=>setTimeout(resolve,10));}}
  function marked(pid,consumer=false){
   try{const stat=fs.readFileSync('/proc/'+pid+'/stat','utf8');if(stat.slice(stat.lastIndexOf(')')+2).split(' ')[0]==='Z')return false;
    const args=fs.readFileSync('/proc/'+pid+'/cmdline').toString().split('\0'),env=fs.readFileSync('/proc/'+pid+'/environ').toString().split('\0');
@@ -157,10 +162,10 @@ async function remoteCrashFixture(kind,boundary,options={}){
  async function stopChildren(){
   await killConsumer();const current=read();
   for(const [pid,group]of [[current.github?.intent?.pid,true],[current.active?.pid,true],[current.watcher,false]])if(pid&&marked(pid))try{process.kill(group?-pid:pid,'SIGKILL');}catch(error){if(error.code!=='ESRCH')throw error;}
-  fixtureAtomic(path.join(control,'stop'),{});let timer;try{assert.equal(await Promise.race([supervisorExit,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Subreaper cleanup timed out')),60000);})]),0);}finally{clearTimeout(timer);}
+  fixtureAtomic(path.join(control,'stop'),{});let timer;try{assert.equal(await Promise.race([supervisorExit,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Subreaper cleanup timed out')),HANG);})]),0);}finally{clearTimeout(timer);}
   for(const pid of [current.github?.intent?.pid,current.active?.pid,current.watcher])if(pid)assert(!fs.existsSync('/proc/'+pid),'Recorded child must be reaped');
  }
- async function cleanup(){try{if(supervisor){await stopChildren();supervisor=null;}}finally{for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,previous);fs.rmSync(dir,{recursive:true,force:true});}}
+ const cleanup=()=>tidy(async()=>{try{if(supervisor){await stopChildren();supervisor=null;}}finally{for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,previous);fs.rmSync(dir,{recursive:true,force:true});}});
  try{
   const python=spawnSync('python3',['-c',"import ctypes; assert ctypes.CDLL(None).prctl(36,1,0,0,0)==0"],{encoding:'utf8'});assert.equal(python.status,0,python.error?.message||python.stderr||'Linux Python subreaper fixture required');
   git(['init','-q']);git(['config','user.name','Fixture']);git(['config','user.email','fixture@example.invalid']);fs.writeFileSync(path.join(repo,'source'),'base');git(['add','.']);git(['commit','-qm','Initial']);const base=git(['rev-parse','HEAD']);fs.writeFileSync(path.join(repo,'source'),'reviewed');git(['commit','-qam','Refs #25']);const head=git(['rev-parse','HEAD']);git(['branch','-m','feature/task']);git(['remote','add','origin','https://github.com/owner/repo.git']);
@@ -178,10 +183,10 @@ async function remoteCrashFixture(kind,boundary,options={}){
   const directory=path.join(home,state.id);fs.mkdirSync(directory,{mode:0o700});config={kind,boundary,repo,git:realGit,head,control,world:path.join(dir,'world.json'),calls:path.join(dir,'calls.jsonl'),native:path.join(dir,'native.jsonl'),stateFile:path.join(directory,'state.json')};fixtureAtomic(process.env.CX_REMOTE_FIXTURE,config);fixtureAtomic(config.stateFile,state);fixtureAtomic(path.join(control,'view.json'),{});fs.writeFileSync(path.join(dir,'signal'),'baseline');
   f.world.tip=state.base;f.world.remote=kind==='push'?base:head;f.world.draft=kind==='ready';f.world.async=options.async||'immediate';fixtureAtomic(config.world,{...f.world,saves:[]});
   for(const cli of ['git','gh','codex']){const executable=path.join(bin,cli);fs.writeFileSync(executable,`#!/usr/bin/env node\nrequire(${JSON.stringify(__filename)}).remoteTransport(${JSON.stringify(cli)},process.argv.slice(2)).catch(error=>{console.error(error.message);process.exitCode=42;});\n`,{mode:0o700});const guard=spawnSync(executable,['--version'],{encoding:'utf8'});assert.equal(guard.status,0,guard.error?.message||guard.signal||guard.stderr);assert.match(guard.stdout,/remote-crash-fixture/);}
-  if(boundary==='review-only')return {config,state,read,lines,cleanup,runtime};
+  if(boundary==='review-only')return {config,state,read,lines,fail,cleanup,runtime};
   if(boundary==='wait'){
    fs.writeFileSync(path.join(control,'wait'),'wait for publication');
-   return {config,state,read,lines,waitFor,cleanup,runtime};
+   return {config,state,read,lines,waitFor,fail,cleanup,control,runtime};
   }
   const hook=path.join(dir,'fault.cjs');fs.writeFileSync(hook,`const fs=require('node:fs'),rename=fs.renameSync;fs.renameSync=function(from,to){const result=rename.call(fs,from,to);if(to===${JSON.stringify(config.stateFile)}){const s=JSON.parse(fs.readFileSync(to)),g=s.github;const intent=${JSON.stringify(boundary)}==='intent'&&g?.intent?.kind===${JSON.stringify(kind)}&&!g.intent.pid;const confirmed=${JSON.stringify(boundary)}==='confirmed'&&!g?.intent&&g?.writes?.at(-1)?.kind===${JSON.stringify(kind)}&&g.writes.at(-1).outcome==='confirmed';const request=${JSON.stringify(boundary)}==='request'&&g?.intent?.kind==='merge'&&!!g.intent.request?.uuid;if(intent||confirmed||request)process.kill(process.pid,'SIGKILL');}return result;};`);
   const supervisorFile=path.join(dir,'subreaper.py');fs.writeFileSync(supervisorFile,`import ctypes,json,os,pathlib,subprocess,sys,time
@@ -194,16 +199,16 @@ def record(name,value):
 child=subprocess.Popen(sys.argv[2:],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 record('consumer.json',{'pid':child.pid})
 record('exit.json',{'returncode':child.wait()})
-deadline=time.monotonic()+30
+parent=os.getppid()
 while True:
  try:
   pid,_=os.waitpid(-1,os.WNOHANG)
  except ChildProcessError:
   if (c/'stop').exists(): break
- if time.monotonic()>deadline: raise RuntimeError('fixture cleanup not requested')
+ if os.getppid()!=parent: raise RuntimeError('the test ended without a cleanup')
  time.sleep(.01)
 `);
-  supervisor=spawn('python3',[supervisorFile,control,process.execPath,'--require',hook,require.resolve('../container/cx-workflow'),'run',state.id],{stdio:'ignore'});supervisorExit=new Promise((resolve,reject)=>{supervisor.once('error',reject);supervisor.once('exit',code=>resolve(code));});supervisorExit.catch(()=>{});await waitFor(()=>fs.existsSync(path.join(control,'consumer.json')),'consumer startup');
+  supervisor=spawn('python3',[supervisorFile,control,process.execPath,'--require',hook,require.resolve('../container/cx-workflow'),'run',state.id],{stdio:['ignore','ignore','inherit']});supervisorExit=new Promise((resolve,reject)=>{supervisor.once('error',reject);supervisor.once('exit',code=>resolve(code));});supervisorExit.then(code=>{if(code)fail(Error('The subreaper ended with code '+code));},fail);await waitFor(()=>fs.existsSync(path.join(control,'consumer.json')),'consumer startup');
   const exited=()=>fs.existsSync(path.join(control,'exit.json'));
   if(boundary==='effect'){
    const effect=()=>fs.existsSync(kind==='review'?config.native:path.join(control,kind+'.effect'));
@@ -214,12 +219,21 @@ while True:
   const current=read();
   if(!options.signal)assert.equal(JSON.parse(fs.readFileSync(path.join(control,'exit.json'))).returncode,-9,
    'Actual consumer SIGKILL required at '+kind+'/'+boundary+' ('+current.status+'): '+String(current.error||'no recorded error').slice(0,512));
-  return {config,state,read,lines,git,waitFor,killConsumer,stopWatcher,stopChildren:async()=>{await stopChildren();supervisor=null;},cleanup,control,dir,runtime,view:value=>fixtureAtomic(path.join(control,'view.json'),value)};
+  return {config,state,read,lines,git,waitFor,fail,killConsumer,stopWatcher,stopChildren:async()=>{await stopChildren();supervisor=null;},cleanup,control,dir,runtime,view:value=>fixtureAtomic(path.join(control,'view.json'),value)};
  }catch(error){await cleanup();throw error;}
 }
-async function remoteResult(promise,label,timeout=60000){let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Timed out '+label)),timeout);})]);}finally{clearTimeout(timer);}}
-async function stopRemoteRun(f,running){if(!running)return;const state=f.read();if(state.consumer===process.pid&&!['completed','cancelled'].includes(state.status))await f.runtime.main(['pause',state.id]);await remoteResult(running,'owned runtime cleanup',5000);}
-let passed=0,selectedGroup='all',currentGroup='baseline';async function test(name,fn){if(selectedGroup!=='all'&&selectedGroup!==currentGroup)return;await fn();console.log('PASS '+name);passed++;}
+async function remoteResult(promise,label,timeout=HANG){let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Timed out '+label)),timeout);})]);}finally{clearTimeout(timer);}}
+const stopRemoteRun=(f,running)=>tidy(async()=>{if(!running)return;const state=f.read();if(state.consumer===process.pid&&!['completed','cancelled'].includes(state.status))await f.runtime.main(['pause',state.id]);await remoteResult(running,'owned runtime cleanup');});
+// What goes wrong while a test is cleaned up must not hide its first error. Without another one, it counts as well.
+let untidy=[];async function tidy(step){try{await step();}catch(error){untidy.push(error);}}
+let passed=0,selectedGroup='all',currentGroup='baseline',only='';
+async function test(name,fn){
+ if(selectedGroup!=='all'&&selectedGroup!==currentGroup||!name.includes(only))return;
+ untidy=[];
+ try{await fn();}catch(error){for(const other of untidy)console.error('Also, while cleaning up after "'+name+'":',other);throw error;}
+ if(untidy.length)throw untidy[0];
+ console.log('PASS '+name);passed++;
+}
 // Fake Docker invokes the real scheduler against the host-selected store.
 async function hostBatch(args,mode){
  const fs=require('node:fs'),path=require('node:path'),github=require('../container/cx-workflow-github.cjs');
@@ -281,7 +295,18 @@ module.exports={hostBatch,printGh,fixture,remoteTransport,remoteCrashFixture};
 if(require.main===module)(async()=>{
 // Simulated owners and their children must use only the fixture's workflow bindings.
 for(const key of Object.keys(process.env))if(key.startsWith('CX_WORKFLOW_'))delete process.env[key];
-const args=process.argv.slice(2);if(args.length){assert(args.length===2&&args[0]==='--group'&&['baseline','write-crash','merge-crash'].includes(args[1]),'Usage: node tests/workflow-github.cjs [--group baseline|write-crash|merge-crash]');selectedGroup=args[1];}
+const args=process.argv.slice(2);if(args[0]==='--group'){assert(args.length===2&&['baseline','write-crash','merge-crash'].includes(args[1]),'Usage: node tests/workflow-github.cjs [--group baseline|write-crash|merge-crash | WORDS]');selectedGroup=args[1];}else only=args[0]||'';
+{
+ const name='a failed test shows its first error, also if its cleanup fails as well';
+ await test(name,async()=>{
+  const said=[],log=console.error,second=()=>tidy(async()=>{throw Error('second');});console.error=(...words)=>said.push(words.join(' '));
+  try{
+   await assert.rejects(test(name,async()=>{try{throw Error('first');}finally{await second();}}),/first/);
+   assert.match(said.join(),/while cleaning up after .*second/);
+   await assert.rejects(test(name,second),/second/);
+  }finally{console.error=log;untidy=[];}
+ });
+}
 await test('image gh preserves HTTP status and literal escapes across response shapes',async()=>{
  const payload={body:'\\u0060 \\u00XX'};
  assert.equal(fakeGh([],{status:200,body:payload}).code,1);
@@ -347,8 +372,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
      const transport=ghTransport(async(args,opts)=>{
       if(url.includes('/actions/runs?')){
        interruptPoll=false;
-       setTimeout(()=>process.kill(process.pid,'SIGTERM'),40);
-       return options.execute([process.execPath,'-e','setTimeout(()=>{},5000)'],opts);
+       return options.execute([process.execPath,'-e','setInterval(()=>{},1000)'],{...opts,onSpawn:()=>process.kill(process.pid,'SIGTERM')});
       }
       return fakeGh(args,await f.request(method,url,body));
      });
@@ -440,7 +464,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   mixed.parallel=true;mixed.max=2;mixed.plan[1].outcome='needs-recovery';
   fixtureAtomic(batchFile,mixed);
   await runtime.withMergeLease('owner/repo',first,async()=>{
-   const deadline=Date.now()+15000;
+   const deadline=Date.now()+HANG;
    const stop=setInterval(()=>{
     const state=JSON.parse(fs.readFileSync(file(first)));
     if((state.github.mergeRequest && !state.active) || Date.now()>deadline){
@@ -714,7 +738,7 @@ await test('killed batch merge owners fence uncertain writes and reconcile ackno
     f.state.batchId=batch.id;
     batch.plan.push({workflowId:f.state.id,dependencies:[],outcome:'running'});
     f.backend.reconcile(f.state).then(()=>f.approve());`;
-   const killed=spawnSync(process.execPath,['-e',code],{timeout:5000,encoding:'utf8'});
+   const killed=spawnSync(process.execPath,['-e',code],{timeout:HANG,encoding:'utf8'});
    assert.equal(killed.signal,'SIGKILL',killed.stderr);
    const {state,writes}=JSON.parse(fs.readFileSync(home+'/snapshot'));
    assert.equal(writes,boundary==='intent'?0:1);
@@ -746,7 +770,7 @@ await test('repository lease survives contention and fences an interrupted merge
   const code=`require(${JSON.stringify(require.resolve('../container/cx-workflow'))})
     .withMergeLease('Owner/Repo','${id}',async()=>process.kill(process.pid,'SIGKILL'))
     .then(result=>process.exitCode=result===null?0:1)`;
-  const compete=()=>spawnSync(process.execPath,['-e',code],{timeout:5000});
+  const compete=()=>spawnSync(process.execPath,['-e',code],{timeout:HANG});
   await runtime.withMergeLease(repo,id,async()=>{assert.equal(compete().status,0);return true;});
   assert.equal(compete().signal,'SIGKILL');
   assert.equal(await runtime.withMergeLease(repo,id,async()=>true),true);
@@ -766,7 +790,7 @@ await test('review-only publication checks the unchanged base but refuses to pus
  const f=await remoteCrashFixture('push','review-only');let running;
  try{
   running=f.runtime.run(f.state.id);
-  const result=await remoteResult(running,'review-only publication',30000);
+  const result=await remoteResult(running,'review-only publication');
   assert.equal(result.status,'blocked',result.error);
   assert.match(result.error,/already contains the reviewed HEAD/);
   const rows=f.lines(f.config.native);
@@ -779,7 +803,7 @@ await test('review-only publication checks the unchanged base but refuses to pus
 for(const kind of ['draft-pr','push','push-only'])await test('coordinator wait with '+kind,async()=>{
  const f=await remoteCrashFixture(kind,'wait');let running;
  try{
-  running=f.runtime.run(f.state.id);running.catch(()=>{});
+  running=f.runtime.run(f.state.id);running.catch(f.fail);
   await f.waitFor(()=>['blocked','waiting'].includes(f.read().status)&&!f.read().active,'wait decision');
   const result=f.read(),prompt=f.lines(f.config.native)[0].input;
   assert.match(prompt,/return approve for the exact local HEAD when local review and checks pass/);
@@ -1863,8 +1887,9 @@ await test('SIGKILL after async UUID save resumes polling past watcher end with 
   const intent=f.read().github.intent;assert.equal(intent.request.uuid,uuid);await f.stopChildren();
   for(const status of ['pending','enqueued']){f.view({async:status});await f.runtime.main(['recover',f.state.id,'--reconciled']);const current=f.read();assert.equal(current.status,'waiting');assert.equal(current.github.intent.id,intent.id);assert.equal(current.github.intent.request.uuid,uuid);assert.equal(current.github.intent.request.status,status);assert(!current.github.merge);assert.equal(current.corrections,2);}
   for(const [view,error]of [[{fail:{path:'/merge-async/',status:503}},/503/],[{remote:c},/another reviewed head/],[{bypassRules:true},/bypasses rules/],[{async:'unrecognized'},/Unknown async merge state/]]){f.view(view);await assert.rejects(f.runtime.main(['recover',f.state.id,'--reconciled']),error);assert.equal(f.read().github.intent.id,intent.id);assert.equal(f.read().github.intent.request.uuid,uuid);assert(!f.read().github.merge);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='merge').length,1);}
-  f.view({async:'pending'});running=f.runtime.run(f.state.id);running.catch(()=>{});await f.waitFor(()=>f.read().github.intent?.request?.status==='pending'&&f.read().consumer===process.pid,'program-owned wait');
-  await new Promise(resolve=>setTimeout(resolve,200));assert.equal(f.lines(f.config.native).length,1,'Program waiting must not make another native turn');
+  f.view({async:'pending'});running=f.runtime.run(f.state.id);running.catch(f.fail);await f.waitFor(()=>f.read().github.intent?.request?.status==='pending'&&f.read().consumer===process.pid,'program-owned wait');
+  const polls=()=>f.lines(f.config.calls).filter(row=>row.url.includes('/merge-async/')).length,before=polls();
+  await f.waitFor(()=>polls()>before+1,'more looks at the merge');assert.equal(f.lines(f.config.native).length,1,'Program waiting must not make another native turn');
   // The async endpoint and watcher agree before the PR itself catches up.
   f.view({async:'merged',merged:false,tip:c,mergeable:'unknown'});
   const spool=path.join(path.dirname(f.config.stateFile),'watch-events.jsonl');
@@ -1919,7 +1944,7 @@ for(const action of ['pause','cancel'])for(const legacy of [false,true])await te
    // Restore the old-format input to exercise its first confirmation save, not a later migrated state.
    fs.writeFileSync(f.config.stateFile,legacySnapshot);const path=require('node:path'),{spawnSync}=require('node:child_process'),hook=path.join(f.dir,'recover-kill.cjs');
    fs.writeFileSync(hook,`const fs=require('node:fs'),rename=fs.renameSync;fs.renameSync=function(from,to){const result=rename.call(fs,from,to);if(to===${JSON.stringify(f.config.stateFile)}){const g=JSON.parse(fs.readFileSync(to)).github;if(!g.intent&&g.writes.at(-1)?.kind==='merge'&&g.writes.at(-1).outcome==='confirmed')process.kill(process.pid,'SIGKILL');}return result;};`);
-   const killed=spawnSync(process.execPath,['--require',hook,require.resolve('../container/cx-workflow'),'recover',f.state.id,'--reconciled'],{encoding:'utf8',timeout:10000});assert.equal(killed.signal,'SIGKILL',killed.stderr);assert.equal(f.read().github.intent,null);assert.equal(f.read().requestedControl,action);assert.equal(!!f.read().cancelRequested,action==='cancel');
+   const killed=spawnSync(process.execPath,['--require',hook,require.resolve('../container/cx-workflow'),'recover',f.state.id,'--reconciled'],{encoding:'utf8',timeout:HANG});assert.equal(killed.signal,'SIGKILL',killed.stderr);assert.equal(f.read().github.intent,null);assert.equal(f.read().requestedControl,action);assert.equal(!!f.read().cancelRequested,action==='cancel');
    const lock=path.join(path.dirname(f.config.stateFile),'recovery.lock');assert.equal(Number(fs.readFileSync(lock)),killed.pid);assert.throws(()=>process.kill(killed.pid,0),{code:'ESRCH'});fs.unlinkSync(lock); // Documented explicit cleanup, only after the exact recovery process was reaped.
   }
   await f.runtime.main(['recover',f.state.id,'--reconciled',...(legacy&&action==='cancel'?['--cleanup-only']:[])]);assert.equal(f.read().status,desired);assert.equal(f.read().github.intent,null);assert.equal(f.read().github.merge.head,f.config.head);assert.equal(f.read().github.writes.filter(row=>row.id===intentId&&row.outcome==='confirmed').length,1);assert.equal(f.lines(f.config.native).length,1);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='close-issue').length,0);assert(!JSON.parse(fs.readFileSync(f.config.world)).issueClosed);
@@ -1962,7 +1987,7 @@ for(const change of ['feedback','ci-attempt','local-head','brief-revision'])awai
   f.view({merged:true,...(change==='feedback'?{feedback:[{id:444,author_association:'OWNER',body:'UNTRUSTED_POST_CRASH_FINDING',updated_at:'new'}]}:change==='ci-attempt'?{attempt:2,runStatus:'queued',runConclusion:null}:{})});
   running=f.runtime.run(f.state.id);const blocked=await remoteResult(running,'stale closure evidence');running=null;assert.equal(blocked.status,'blocked');assert.match(blocked.error,/new evidence/);assert.equal(blocked.accepted,null);assert.equal(blocked.corrections,2);assert.equal(blocked.coordinator,uuid);assert.equal(f.lines(f.config.native).length,1);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='merge').length,1);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='close-issue').length,0);assert(!JSON.parse(fs.readFileSync(f.config.world)).issueClosed);
   if(change==='feedback'){
-   await f.runtime.main(['recover',f.state.id,'--reconciled']);fs.writeFileSync(path.join(f.control,'wait'),'owner decision needed');running=f.runtime.run(f.state.id);running.catch(()=>{});await f.waitFor(()=>f.read().status==='waiting'&&!f.read().active&&f.lines(f.config.native).length===2,'coordinator receives new feedback');assert(f.lines(f.config.native).at(-1).input.includes('UNTRUSTED_POST_CRASH_FINDING'));assert.equal(f.read().corrections,2);await f.runtime.main(['pause',f.state.id]);await remoteResult(running,'feedback wait pause');running=null;assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='close-issue').length,0);
+   await f.runtime.main(['recover',f.state.id,'--reconciled']);fs.writeFileSync(path.join(f.control,'wait'),'owner decision needed');running=f.runtime.run(f.state.id);running.catch(f.fail);await f.waitFor(()=>f.read().status==='waiting'&&!f.read().active&&f.lines(f.config.native).length===2,'coordinator receives new feedback');assert(f.lines(f.config.native).at(-1).input.includes('UNTRUSTED_POST_CRASH_FINDING'));assert.equal(f.read().corrections,2);await f.runtime.main(['pause',f.state.id]);await remoteResult(running,'feedback wait pause');running=null;assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='close-issue').length,0);
   }
  }finally{await stopRemoteRun(f,running);await f.cleanup();}
 });
@@ -1976,7 +2001,7 @@ await test('a watcher that cannot start is started again, and the workflow goes 
   await f.runtime.main(['recover',f.state.id,'--reconciled']);
   // A damaged state makes the real watcher report an error and exit.
   fs.writeFileSync(path_(f,'watch.json'),'garbage');
-  running=f.runtime.run(f.state.id);running.catch(()=>{});
+  running=f.runtime.run(f.state.id);running.catch(f.fail);
   await f.waitFor(()=>watchEvents(f).length,'end of the watcher');
   const [{reason,next}]=watchEvents(f);
   assert.match(reason,/exit code 1/);assert(reason.length>40&&Date.parse(next)>0,reason);
@@ -1988,15 +2013,15 @@ await test('a watcher that cannot start is started again, and the workflow goes 
 await test('an error of the watcher is kept, and nothing is written twice because of it',async()=>{
  const fs=require('node:fs'),path=require('node:path');
  const f=await remoteCrashFixture('review','wait');let running;
- const control=path.join(path.dirname(process.env.CX_REMOTE_FIXTURE),'control');
  try{
-  fs.unlinkSync(path.join(control,'wait'));
-  running=f.runtime.run(f.state.id);running.catch(()=>{});
+  fs.unlinkSync(path.join(f.control,'wait'));
+  running=f.runtime.run(f.state.id);running.catch(f.fail);
   await f.waitFor(()=>f.lines(f.config.native).length===1,'native review');
   fixtureAppend(path_(f,'watch-events.jsonl'),
    {event:'error',deliveryId:'e1',source:'github',target:'owner/repo',data:{message:'GitHub rejected the credential.'}});
-  await new Promise(resolve=>setTimeout(resolve,20));process.kill(f.read().watcher,'SIGKILL');
-  const result=await remoteResult(running,'review with a watcher error',40000);running=null;
+  process.kill(f.read().watcher,'SIGKILL');
+  fs.writeFileSync(path.join(f.control,'answer'),'');
+  const result=await remoteResult(running,'review with a watcher error');running=null;
   assert.equal(result.status,'completed',result.error);
   assert(f.lines(path_(f,'events.jsonl')).some(row=>row.kind==='watch-error'&&/GitHub rejected the credential\./.test(row.message)));
   const kinds=f.lines(f.config.calls).filter(row=>row.kind).map(row=>row.kind);
@@ -2011,8 +2036,8 @@ await test('runtime resumes an async merge across a forced stale transport write
  const dir=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP||os.tmpdir(),'cx-gh-runtime-')),old={...process.env};
  const repository=path.join(dir,'repo');fs.mkdirSync(repository);let running=null,started=false;
  const control=path.join(dir,'control');fs.mkdirSync(control);
- const bounded=async(promise,label,ms=120000)=>{let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Timed out: '+mode+' '+label)),ms);})]);}finally{clearTimeout(timer);}};
- const waitFor=async(predicate,label)=>{const deadline=Date.now()+60000;while(!predicate()){assert(Date.now()<deadline,'Timed out: '+mode+' '+label);await new Promise(r=>setTimeout(r,10));}};
+ const bounded=(promise,label)=>remoteResult(promise,mode+' '+label);let failure;const fail=error=>{failure||=error;};
+ const waitFor=async(predicate,label)=>{const deadline=Date.now()+HANG;while(!predicate()){if(failure)throw failure;assert(Date.now()<deadline,'Timed out: '+mode+' '+label);await new Promise(r=>setTimeout(r,10));}};
  const git=(args)=>{const result=spawnSync('git',['-C',repository,...args],{encoding:'utf8'});assert.equal(result.status,0,result.stderr);return result.stdout.trim();};
  try{
  git(['init','-q']);git(['config','user.name','Fixture']);git(['config','user.email','fixture@example.invalid']);fs.writeFileSync(path.join(repository,'source'),'fixture');git(['add','source']);git(['commit','-qm','Initial']);git(['branch','-m','feature/task']);const head=git(['rev-parse','HEAD']);
@@ -2040,7 +2065,7 @@ process.stdin.on('data',x=>input+=x);process.stdin.on('end',async()=>{
  if(method==='GET'&&fs.existsSync(marker('arm'))){
   fs.renameSync(marker('arm'),marker('claimed'));barrier=true;
   fs.writeFileSync(marker('read'),JSON.stringify({merged:f.world.merged}));
-  const deadline=Date.now()+60000;
+  const deadline=Date.now()+${HANG};
   while(!fs.existsSync(marker('release'))){if(Date.now()>deadline)throw Error('Fixture barrier timed out');await new Promise(r=>setTimeout(r,10));}
  }
  const temporary=file+'.'+process.pid+'.tmp';fs.writeFileSync(temporary,JSON.stringify(f.world));fs.renameSync(temporary,file);
@@ -2058,9 +2083,9 @@ const fs=require('node:fs');let input='';process.stdin.on('data',x=>input+=x);pr
   runtime.trackWait(f.state,Date.now()-1000000);
   runtime.trackWait(f.state);
  }
- fs.writeFileSync(stateFile,JSON.stringify(f.state));started=true;const first=running=runtime.run(f.state.id);
+ fs.writeFileSync(stateFile,JSON.stringify(f.state));started=true;const first=running=runtime.run(f.state.id);first.catch(fail);const read=()=>JSON.parse(fs.readFileSync(stateFile));
  if(quiet){
-  for(let i=0;i<6000;i++){await new Promise(r=>setTimeout(r,10));if(JSON.parse(fs.readFileSync(stateFile)).github?.snapshot)break;}
+  await waitFor(()=>read().github?.snapshot,'first look at GitHub');
   const action=mode==='quiet-pause'?'pause':'cancel';await runtime.main([action,f.state.id]);const stopped=await bounded(first,'quiet control');running=null;
   assert.equal(stopped.status,action==='pause'?'paused':'cancelled');assert(!fs.existsSync(path.join(stateDirectory,'control.json')));assert(!fs.existsSync(process.env.CX_TEST_NATIVE_CALLS));
   if(mode==='quiet-pause'){
@@ -2068,7 +2093,6 @@ const fs=require('node:fs');let input='';process.stdin.on('data',x=>input+=x);pr
    try{
     console.log=()=>{};
     running=runtime.main(['resume',f.state.id]);
-    const read=()=>JSON.parse(fs.readFileSync(stateFile));
     await waitFor(()=>read().consumer && read().watcher,'resumed consumer');
     assert.equal(read().status,'waiting');
     assert.deepEqual(read().wait,f.state.wait);
@@ -2079,8 +2103,8 @@ const fs=require('node:fs');let input='';process.stdin.on('data',x=>input+=x);pr
   }
   continue;
  }
- for(let i=0;i<6000;i++){await new Promise(r=>setTimeout(r,10));const current=JSON.parse(fs.readFileSync(stateFile));if(current.github?.intent?.request&&!current.active)break;}
- let current=JSON.parse(fs.readFileSync(stateFile));assert(current.github.intent.request);assert.equal(current.active,null);assert.equal(fs.readFileSync(process.env.CX_TEST_NATIVE_CALLS,'utf8').split('role coordinator.').length-1,1);
+ await waitFor(()=>read().github?.intent?.request&&!read().active,'pending merge');
+ let current=read();assert(current.github.intent.request);assert.equal(current.active,null);assert.equal(fs.readFileSync(process.env.CX_TEST_NATIVE_CALLS,'utf8').split('role coordinator.').length-1,1);
  if(cancelPending){
   // Route the live request through the host while the consumer still owns the merge intent.
   const id=f.state.id,instance='a'.repeat(32),container='cx-workflow-'+instance;
@@ -2093,7 +2117,7 @@ case "$1" in
 esac
 `,{mode:0o700});
   const result=spawnSync('python3',[path.resolve(__dirname,'../bin/cx-workflow-host.py'),'control',dir,'cancel',id],
-    {env:{...process.env,FIXTURE_RUNTIME:require.resolve('../container/cx-workflow')},encoding:'utf8',timeout:10000});
+    {env:{...process.env,FIXTURE_RUNTIME:require.resolve('../container/cx-workflow')},encoding:'utf8',timeout:HANG});
   assert.equal(result.status,0,result.stderr);
   const receipt=JSON.parse(result.stdout);
   assert.equal(receipt.id,id);assert.equal(receipt.operation,'cancel');assert.equal(receipt.pending,true);
@@ -2105,7 +2129,7 @@ esac
  if(cancelPending){await assert.rejects(runtime.run(f.state.id),/recovery|runnable/);fs.writeFileSync(path.join(control,'merged'),'confirmed');await runtime.main(['recover',f.state.id,'--reconciled']);const cancelled=JSON.parse(fs.readFileSync(stateFile));assert.equal(cancelled.status,'cancelled');assert.equal(cancelled.github.intent,null);const actual=JSON.parse(fs.readFileSync(process.env.CX_TEST_GITHUB_WORLD));assert(!actual.issueClosed);assert.equal(actual.requests.filter(x=>x.method==='PUT').length,1);assert.equal(fs.readFileSync(process.env.CX_TEST_NATIVE_CALLS,'utf8').split('role coordinator.').length-1,1);continue;}
  if(cancelIdle){fs.writeFileSync(path.join(control,'merged'),'confirmed');fs.writeFileSync(path.join(control,'cancel-on-pr'),'once');}
  else fs.writeFileSync(path.join(control,'arm'),'force stale snapshot');
- const output=console.log;console.log=()=>{};const resumed=running=runtime.main(['resume',f.state.id]).then(()=>JSON.parse(fs.readFileSync(stateFile))).finally(()=>{console.log=output;});
+ const output=console.log;console.log=()=>{};const resumed=running=runtime.main(['resume',f.state.id]).then(read).finally(()=>{console.log=output;});resumed.catch(fail);
  if(!cancelIdle){
   await waitFor(()=>fs.existsSync(path.join(control,'read')),'stale GET barrier');
   assert.equal(JSON.parse(fs.readFileSync(path.join(control,'read'))).merged,false);
@@ -2118,14 +2142,14 @@ esac
  if(cancelIdle){assert(['cancelled','needs-recovery'].includes(completed.status));assert.equal(JSON.parse(fs.readFileSync(process.env.CX_TEST_GITHUB_WORLD)).issueClosed,false);assert(!fs.existsSync(path.join(stateDirectory,'control.json')));}
  else{assert.equal(completed.status,'completed');assert.equal(completed.github.merge.head,head);}
  const finalWorld=JSON.parse(fs.readFileSync(process.env.CX_TEST_GITHUB_WORLD));assert.equal(finalWorld.requests.filter(x=>x.method==='PUT').length,1);assert.equal(fs.readFileSync(process.env.CX_TEST_NATIVE_CALLS,'utf8').split('role coordinator.').length-1,1);
- }finally{
+ }finally{await tidy(async()=>{
   try{
    // Release a forced stale GET even if a preceding assertion fails, then stop the owned consumer.
    fs.writeFileSync(path.join(control,'release'),'cleanup');
-   if(running){const id=fs.readdirSync(path.join(dir,'private')).find(name=>fs.existsSync(path.join(dir,'private',name,'state.json')));if(id)await runtime.main(['pause',id]);await bounded(running,'consumer cleanup',5000);}
+   if(running){const id=fs.readdirSync(path.join(dir,'private')).find(name=>fs.existsSync(path.join(dir,'private',name,'state.json')));if(id)await runtime.main(['pause',id]);await bounded(running,'consumer cleanup');}
    if(started)for(const id of fs.readdirSync(path.join(dir,'private'))){const stateFile=path.join(dir,'private',id,'state.json');if(!fs.existsSync(stateFile))continue;const state=JSON.parse(fs.readFileSync(stateFile));assert.equal(state.consumer,null,'fixture must stop its consumer');assert.equal(state.watcher,null,'fixture must stop its watcher');assert(!fs.existsSync(path.join(dir,'private',id,'consumer.lock')),'fixture must release its consumer lease');}
   }finally{for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,old);fs.rmSync(dir,{recursive:true,force:true});}
- }
+ });}
  }
 });
 await test('immediate confirmed merge rechecks feedback and checks before issue closure',async()=>{for(const flag of ['lateMergeFeedback','lateMergeCheck']){const f=fixture();f.state.brief.actions.push('close-issue');f.state.brief.github.completeIssue=true;await f.backend.reconcile(f.state);f.world[flag]=true;assert.equal(await f.approve(),false);assert(f.world.merged);assert(!f.world.issueClosed);assert.equal(f.state.status,'blocked');}});
