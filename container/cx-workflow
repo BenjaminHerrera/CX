@@ -153,6 +153,7 @@ function save(state) {
     state.issueReport = parentDelivery.issueReport(state);
     if (terminal) state.report = JSON.stringify(state.issueReport);
   }
+  state.saves = (state.saves || 0) + 1;  // Tells an old state from a new one, also if the clock changes. See `observe` of the parent delivery.
   state.updated = new Date().toISOString(); atomic(path.join(location(state.id), 'state.json'), state); workflowSessions.publish(state);
   if (previous !== state.wait?.id || stalled !== state.wait?.stalled)
     batchUpdates.get(state)?.();

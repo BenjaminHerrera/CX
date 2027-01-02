@@ -261,6 +261,18 @@ async function main(){
   assert.deepEqual(bodies.map(body=>/^Outdated: revision 2 is current\. Take no action/m.test(body)),[false,true,false]);
 assert.equal(parent.projection(f.state.id).delivery,'received');
  }finally{if(running){parent.stop(f.state.id);await running.catch(()=>{});}await f.close();}});
+ await test('an older state of the same revision does not report an outcome twice',async()=>{const f=await fixture();try{
+  // The workflow saves, and a receiver looks a moment later with the state that it read before.
+  const states=[['blocked','Which colour?'],['ready','Which colour?'],['blocked','Which size?']].map(([status,error])=>{Object.assign(f.state,{status,error});runtime.save(f.state);return structuredClone(f.state);});
+  const told=()=>parent.ledger(f.state.id).pending.map(row=>row.summary);
+  assert.deepEqual(told(),['Which colour?','Which size?']);
+  for(const old of states)assert.equal(parent.observe(old).error,null);
+  assert.deepEqual(told(),['Which colour?','Which size?']);
+  // The same question once more, after something else, is news. So is one of a CX version that does not count its saves.
+  for(const [status,error] of [['ready',null],['blocked','Which size?']]){Object.assign(f.state,{status,error});runtime.save(f.state);}
+  assert.deepEqual(told(),['Which colour?','Which size?','Which size?']);
+  parent.observe({...structuredClone(f.state),error:'Which shape?'});assert.equal(told().at(-1),'Which shape?');
+ }finally{await f.close();}});
  await test('a notice from before a revision says so within its bound and only once',async()=>{const f=await fixture();try{
   const dir=path.dirname(f.file),file=path.join(dir,'parent-notices.json');
   f.state.status='blocked';f.state.decisions='x'.repeat(400);f.save();parent.observe(f.state);

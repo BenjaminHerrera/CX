@@ -194,9 +194,9 @@ function observe(state){
       }
       return {notice:value.latest};
     }
-    // The receiver can still hold the state from before a revision. It must not
-    // reset the signature, or the same outcome would be reported twice.
-    if((state.revision||1)<(value.revision||0))return {notice:value.latest||null,error:value.error};
+    // The receiver can still hold an older state, from before a revision or an earlier
+    // save. It must not reset the signature, or the same outcome would be reported twice.
+    if((state.revision||1)<(value.revision||0)||(state.saves||0)<(value.saves||0))return {notice:value.latest||null,error:value.error};
     if(registered&&value.pending.some(row=>row.delivery==='ui-only')){
       for(const row of value.pending)if(row.delivery==='ui-only')row.delivery='pending';
       if(value.latest?.delivery==='ui-only')value.latest.delivery='pending';
@@ -213,7 +213,7 @@ function observe(state){
         notice.body=state.preset && !stall ? body(notice,issueReport(state),state.preset.plan.report==='summary') : body(notice);
         notice.bodyDigest=hash(notice.body);if(Buffer.byteLength(notice.body)>1000)throw Error('Parent notice exceeds payload bound');value.pending.push(notice);value.latest=notice;
       }
-      value.lastSignature=signature;value.revision=state.revision||1;value.sequence=sequence;value.error=null;atomic(path.join(dir,'parent-notices.json'),value);
+      value.lastSignature=signature;value.revision=state.revision||1;if(state.saves)value.saves=state.saves;value.sequence=sequence;value.error=null;atomic(path.join(dir,'parent-notices.json'),value);
     }
     fs.rmSync(path.join(dir,'parent-notices-error.json'),{force:true});return {notice:value.latest||null,error:value.error};
   }catch(error){

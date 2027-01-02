@@ -224,7 +224,7 @@ await test('SIGKILL completion cleanup survives repeated service restarts withou
   for(let attempt=0;attempt<2;attempt++){
    if(restarted&&attempt){const current=await restartService(s,instance);assert.equal(current.status,'completed');assert.equal(current.serviceRestart.previousStatus,'completed');}
    await runtime.main(['recover',s.id,'--reconciled','--cleanup-only']);const after=JSON.parse(fs.readFileSync(file(s)));
-   for(const key of Object.keys(completed).filter(key=>!['consumer','consumerIdentity','watcher','sessions','updated'].includes(key)))assert.deepEqual(after[key],completed[key],key);
+   for(const key of Object.keys(completed).filter(key=>!['consumer','consumerIdentity','watcher','sessions','saves','updated'].includes(key)))assert.deepEqual(after[key],completed[key],key);
    assert.equal(after.consumer,null);assert.equal(after.consumerIdentity,undefined);assert.equal(after.watcher,null);assert.equal(after.sessions[0].status,'completed');assert.equal(claims(cli,s).length,0);assert.equal(starts(cli,s).length,0);
    assert.equal(rows().length,calls);assert(!fs.existsSync(githubCalls));assert.equal(fs.readFileSync(dirty,'utf8'),'Preserve dirty work');assert(!fs.existsSync(path.join(home,s.id,'consumer.lock')));assert(!fs.existsSync(path.join(home,s.id,'recovery.lock')));
   }
