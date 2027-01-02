@@ -586,9 +586,10 @@ jobs:
     assert(summary.includes('unit (chain.yml, only if it runs: needs changes)'));
     assert(summary.includes('package (chain.yml, only if it runs: needs unit)'));
     const reusable='on: pull_request\njobs:\n  call:\n    uses: ./.github/workflows/reuse.yml';
-    const call=await discoverJobs([[file,reusable]],'trunk',{
+    const reuse='.github/workflows/reuse.yml',texts={[file]:reusable,[reuse]:'on: workflow_call\njobs:\n  test: {}'};
+    const call=await discoverJobs(Object.entries(texts),'trunk',{
       api:async(method,url)=>url.includes('/contents/') ?
-        {sha:execFileSync('git',['hash-object','--stdin'],{input:reusable,encoding:'utf8'}).trim()} :
+        {sha:execFileSync('git',['hash-object','--stdin'],{input:texts[url.includes(reuse)?reuse:file],encoding:'utf8'}).trim()} :
         {workflow_runs:[{id:45,path:file,event:'pull_request',conclusion:'success',head_sha:head,pull_requests:[]}]},
       list:async()=>[{run_id:45,name:'call / Test'}]
     },'/repos/org/example');

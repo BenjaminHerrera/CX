@@ -420,8 +420,18 @@ function changesPerRun(text = '') {
       .test(expression.replace(/'(?:[^']|'')*'/g,"''")));
 }
 
+const blobOf = text => createHash('sha1').update('blob '+Buffer.byteLength(text)+'\0').update(text).digest('hex');
+
+// A workflow of the same repository that this one calls also decides about the names of the jobs, and so does what that one calls.
+function withCalled(file, texts) {
+  const files = new Set([file]);
+  for (const name of files)
+    for (const [,,called] of (texts.get(name) || '').matchAll(/\buses['"]?\s*:\s*(['"]?)\.\/(\.github\/workflows\/[^\s'"#,}]+)/g)) files.add(called);
+  return [...files].map(name=>[name,texts.has(name) ? blobOf(texts.get(name)) : undefined]);
+}
+
 async function discoverJobs(workflows, branch, backend, root) {
-  const jobs = [], uncertainties = [];
+  const jobs = [], uncertainties = [], texts = new Map(workflows);
   for (const [file,text] of workflows) {
     try {
       const {on,jobs:definitions} = metadata(text);
@@ -459,16 +469,21 @@ async function discoverJobs(workflows, branch, backend, root) {
       const runs = await backend.api('GET',url+'?event=pull_request&status=success&per_page=10')
         .catch(error=>{ if (error.status===404) return {}; throw error; });
       // Closed PRs often have no pull_requests entry. Match the workflow
-      // blob at the run's head instead, so old matrices cannot pin stale names.
-      const blob = createHash('sha1').update('blob '+Buffer.byteLength(text)+'\0').update(text).digest('hex');
-      const contents = root+'/contents/'+file.split('/').map(encodeURIComponent).join('/');
+      // blobs at the run's head instead, so old matrices cannot pin stale names.
+      const blobs = withCalled(file,texts);
+      const sameAt = async head => {
+        for (const [name,blob] of blobs) {
+          const version = await backend.api('GET',root+'/contents/'+name.split('/').map(encodeURIComponent).join('/')+'?ref='+head)
+            .catch(error=>{ if (error.status===404) return null; throw error; });
+          if (version?.sha !== blob) return false;
+        }
+        return true;
+      };
       let run;
       for (const candidate of runs.workflow_runs || []) {
         if (!Number.isSafeInteger(candidate.id) || candidate.path !== file || candidate.event !== 'pull_request' ||
             candidate.conclusion !== 'success' || !/^[a-f0-9]{40}$/.test(candidate.head_sha)) continue;
-        const version = await backend.api('GET',contents+'?ref='+candidate.head_sha)
-          .catch(error=>{ if (error.status===404) return null; throw error; });
-        if (version?.sha === blob) { run = candidate; break; }
+        if (await sameAt(candidate.head_sha)) { run = candidate; break; }
       }
       const previous = run ? await backend.list(root+'/actions/runs/'+run.id+'/jobs?filter=latest','jobs') : [];
       // Exact static names win, then the longest matching literal prefix.

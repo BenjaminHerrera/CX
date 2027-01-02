@@ -193,7 +193,8 @@ It selects `pull_request` jobs targeting that branch. The plan records the
 file, job ID, display names, conditions and uncertainties. For matrix jobs,
 expressions and reusable workflows it may obtain names from an earlier
 successful PR run if the workflow file at that run's head matches the base
-file exactly. CX matches exact static names first, then the longest matching
+file exactly. The same applies to workflows of the same repository that it calls
+with `uses: ./.github/workflows/NAME.yml`. CX matches exact static names first, then the longest matching
 literal prefix. When prefixes tie, any unconditional match keeps the check
 mandatory. CX leaves unresolved names out and reports the gap. That includes
 names or matrices that change with each pull request, such as names with the

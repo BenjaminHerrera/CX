@@ -1198,6 +1198,23 @@ jobs:
  assert(await f.approve());
  assert(f.world.merged);
 });
+const ciFile='.github/workflows/ci.yml';
+await test('job names are only learned from a run with the same called workflows',async()=>{
+ const call='.github/workflows/call.yml',deep='.github/workflows/deep.yml',sha=text=>require('node:child_process').execFileSync('git',['hash-object','--stdin'],{input:text,encoding:'utf8'}).trim();
+ const texts={[ciFile]:'on: pull_request\njobs:\n  call:\n    uses: ./.github/workflows/call.yml',[call]:"on: workflow_call\njobs:\n  a: {uses: './.github/workflows/deep.yml'}",[deep]:'on: workflow_call\njobs:\n  b: {}'};
+ const discover=earlier=>require('../container/cx-workflow-issue.cjs').discoverJobs(Object.entries(texts),'main',{
+  api:async(method,url)=>{
+   const file=/\/contents\/(.*)\?ref=/.exec(url)?.[1];
+   if(!file)return {workflow_runs:[{id:42,path:ciFile,event:'pull_request',conclusion:'success',head_sha:b}]};
+   if(earlier[file]===null)throw Object.assign(Error('missing'),{status:404});
+   return {sha:sha(earlier[file]??texts[file])};
+  },list:async()=>[{run_id:42,name:'call / a / b'}]},'/repos/owner/repo');
+ assert.deepEqual((await discover({})).jobs[0].names,['call / a / b']);
+ for(const earlier of [{[ciFile]:'other'},{[call]:'other'},{[deep]:'other'},{[deep]:null}]){
+  const {jobs,uncertainties}=await discover(earlier);
+  assert.deepEqual(jobs[0].names,[],JSON.stringify(earlier));assert.match(uncertainties[0],/ci\.yml call has unresolved reusable workflow names/);
+ }
+});
 for(const stopAt of ['review','complete'])for(const loseEdit of [false,true])
  await test('remove ordinary PR notice once at '+stopAt+', lost edit='+loseEdit,async()=>{
  const f=fixture({existing:false});
