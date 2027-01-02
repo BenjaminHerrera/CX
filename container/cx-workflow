@@ -2707,6 +2707,7 @@ async function onlyHere(state, signal, executeGit = execute) {
 async function reviewCompletion(state, backend, signal, turn = ask, executeGit = execute) {
   currentInstructions(state);
   if (await backend.closedAlready(state)) return;
+  if (state.github.lateChecks && await backend.awaitLateChecks(state)) return;
   const missing = await onlyHere(state, signal, executeGit);  // Also files that nobody has committed
   if (missing.length) {
     const {pr, issue} = state.github;
@@ -3407,7 +3408,7 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
       }});backend.initialize(state);}
     if (resumeClosure) {
       await backend.resumeClosure(state);
-      if (state.status !== 'ready') return state;
+      if (!['ready','waiting'].includes(state.status)) return state;
     }
     while (state.preset && !state.preset.posted && !stop.signal.aborted) {
       try { await prepareIssue(state, backend, stop.signal); }
@@ -3503,6 +3504,7 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
         if (retryMerge) mergePollDelay = Math.min(120000,mergePollDelay*2);
         githubDirty=false;
         if(state.github.intent?.kind==='merge'&&state.github.intent.request)await backend.finish(state,{role:'coordinator'});
+        else if(state.status==='waiting'&&state.github.lateChecks)await backend.finishMerged(state);  // Merged. Only checks are left.
         else await backend.reconcile(state);
         if (continued) {
           console.error('Continued idle issue #'+state.brief.github.issue+' ('+id+') after GitHub refresh');
@@ -3540,7 +3542,7 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
       // arrives. Check the durable end event before treating exit as failure.
       if (watchFailure && backend && !state.github.watchEnd) drain();
       checkWatcher();
-      if(state.status==='waiting' && !state.pending.length) {
+      if(state.status==='waiting' && (!state.pending.length || state.github?.lateChecks)) {
         checkWait(state);
         if(!backend&&!watcher) {state.status='waiting-for-user';break;}
         await new Promise(resolve=>{wake=resolve;const timer=setTimeout(()=>{wake=undefined;resolve();},500);timer.unref();});continue;

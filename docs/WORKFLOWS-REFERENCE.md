@@ -368,6 +368,7 @@ Existing workflows keep their saved limits and usage when CX is upgraded.
 | A local check cannot start, or did not finish twice in a row | Correct it, leave it out, or raise `limits.checkSeconds` |
 | It is not confirmed that the issue is complete | Say what is missing, or that it is complete as it is |
 | Somebody closed the pull request on GitHub | Open it again, or cancel the issue |
+| A check failed after the merge | Start it again on GitHub, and resume the workflow or its batch when it has passed. Or say that CX should close the issue as it is. Without the issue preset, close it yourself |
 | `Merge confirmed; new evidence needs review` | Only without the issue preset. The PR is merged, but the issue is still open. Run `cx workflows resume ID` on your computer, `cx-workflow resume ID` inside CX, or resume the batch. If a new comment is the reason, close the issue yourself |
 
 ### Sensitive Paths
@@ -746,6 +747,10 @@ not in the plan, and then a skipped run blocks the merge.
 whether its workflow is switched off, and then no longer waits for it. The journal
 has one `workflow-switched-off` entry for each file. Checks that GitHub or your
 `requiredChecks` name stay required.
+
+**After the merge.** If a job started or ended only then, the issue stays open until all
+checks have passed. Nobody has to review them again. After a failure, CX stops and names
+the runs.
 
 CX stops on unreadable branch rules unless GitHub explicitly says the plan
 or repository visibility prevents their use. The issue plan identifies those
