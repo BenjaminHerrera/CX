@@ -4982,6 +4982,7 @@ class Bot:
         if not card.get('message'):
             channel = await self.board()
             card.update(channel=channel, message=(await self.post(channel, '', embeds=[embed], components=controls, silent=True))['id'])
+            self.store.save()
         # Each question has its own number, so the next one is news again.
         news = f"question {question['id']}" if question else state
         if card.get('asked') and card.get('told') != news:
@@ -5001,6 +5002,7 @@ class Bot:
             card['told'] = news
             card['notice'] = posted[0]['message'] if posted else None
         card.update(shown=key, ended=finished)
+        self.store.save()  # A stop before the next card must not repeat this message.
 
     async def origin(self, path):
         """The GitHub address of a project, for links."""

@@ -7550,6 +7550,24 @@ else:
         self.assertEqual(bot.store.state['workflows'], {})
         self.assertFalse(bot.store.state.get('board'))
 
+    async def test_a_stop_between_two_cards_repeats_no_message(self):
+        bot = await self.begin()
+        await self.look(bot, [])
+        first, second = self.ended(1), self.ended(2)
+        draw = bot.draw_workflow
+
+        async def failing(item, card):
+            if item['id'] == second['id']:
+                raise OSError('Discord is away')
+            await draw(item, card)
+        with mock.patch.object(bot, 'draw_workflow', failing), self.assertRaises(OSError):
+            await self.look(bot, [first, second], 1)
+        await self.end(bot, crash=True)
+        bot = await self.begin()
+        await self.look(bot, [first, second])
+        self.assertEqual([len(self.about(bot, number)) for number in (1, 2)], [1, 1])
+        self.assertEqual(len([m for m in self.discord.messages[bot.store.state['board']] if m.get('embeds')]), 2)
+
     async def test_a_stopped_queue_leaves_its_questions_to_the_card(self):
         bot = await self.begin()
         queue, identity = str(uuid.uuid4()), str(uuid.uuid4())
