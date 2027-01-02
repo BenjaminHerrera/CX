@@ -1211,7 +1211,7 @@ jobs:
 const workflowRun=(id,file,jobs,event='pull_request')=>{
  const ends=Object.values(jobs),open=ends.includes(null);
  return {id,workflow_id:file.length,path:file,event,status:open?'in_progress':'completed',
-  conclusion:open?null:ends.every(end=>end==='skipped')?'skipped':ends.includes('failure')?'failure':'success',
+  conclusion:open?null:ends.every(end=>end==='skipped')?'skipped':['failure','cancelled'].find(end=>ends.includes(end))||'success',
   jobs:Object.entries(jobs).map(([name,conclusion],n)=>({id:id*10+n,name,status:conclusion?'completed':'in_progress',conclusion}))};
 };
 const ciFile='.github/workflows/ci.yml',lintFile='.github/workflows/lint.yml';
@@ -1299,6 +1299,32 @@ jobs:
  assert.equal(await g.approve(),false);
  assert(g.world.draft);assert.equal(g.state.status,'waiting');
  assert.match(g.state.waitReason,/^GitHub starts check ci, check test \(22\) only when .* Mark pull request #7 ready on GitHub$/);
+});
+await test('only the newest run of a workflow that is no longer skipped counts, also if it runs for a push as well',async()=>{
+ const {draftWorkflows}=require('../container/cx-workflow-issue.cjs'),{failedRequired}=require('../container/cx-workflow');
+ const text='on:\n  push:\n  pull_request:\n    types: [opened, synchronize, ready_for_review]\njobs:\n  ci:\n    if: github.event.pull_request.draft != true';
+ const judge=async(runs,draft=false)=>{
+  const f=fixture();
+  f.state.preset={plan:{draftWorkflows:draftWorkflows([[ciFile,text]],'main')}};f.state.brief.github.requiredChecks=['ci'];
+  Object.assign(f.world,{draft,requiredApp:15368,runs});
+  const {checks}=await f.backend.reconcile(f.state);f.consume();
+  return {f,checks,failures:failedRequired({},checks).failures};
+ };
+ const push=(id,end)=>workflowRun(id,ciFile,{ci:end},'push'),pull=(id,end)=>workflowRun(id,ciFile,{ci:end});
+ // Both share one concurrency group, so GitHub cancels the older one.
+ for(const runs of [[push(50,'cancelled'),pull(51,'success')],[pull(50,'cancelled'),push(51,'success')]]){
+  const {f,checks,failures}=await judge(runs);
+  assert.deepEqual([checks.successful,failures],[true,[]]);
+  assert(await f.approve());assert(f.world.merged);
+ }
+ // The newest one still counts, and a skipped one never hides what the other has found.
+ for(const runs of [[push(50,'success'),pull(51,'cancelled')],[pull(50,'success'),push(51,'failure')],[pull(50,'success'),push(51,null)],[push(50,'failure'),pull(51,'skipped')],[push(50,null),pull(51,'skipped')]]){
+  const {f,checks}=await judge(runs);
+  assert.equal(checks.successful,false);assert.equal(await f.approve(),false);assert(!f.world.merged,JSON.stringify(runs.map(run=>run.conclusion)));
+ }
+ // On a draft, the run for the pull request says what is missing, also behind a newer push.
+ const {f,checks}=await judge([pull(50,'skipped'),workflowRun(51,ciFile,{other:'success'},'push')],true);
+ assert.deepEqual(checks.afterDraft,['ci']);assert.equal(await f.approve(),false);assert.deepEqual([f.world.draft,f.world.merged],[false,false]);
 });
 await test('jobs that start when a draft is marked ready are seen before the merge',async()=>{
  let time=Date.parse('2026-01-01T00:00:00Z');

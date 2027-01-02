@@ -558,7 +558,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
   async function checks(state,head,required,draft){
     const root=base(state),drafts=draftWorkflows(state);const status=await api('GET',root+'/commits/'+head+'/status');if(status.sha!==head)throw Error('Commit status returned another head');
     const statuses=await list(root+'/commits/'+head+'/statuses');
-    let source='checks',checkRuns=[],actions,observations,skippedJobs=new Set(),notStarted=[];
+    let source='checks',checkRuns=[],actions,observations,skippedJobs=new Set(),draftRuns;
     try{checkRuns=await list(root+'/commits/'+head+'/check-runs?filter=latest','check_runs');}
     catch(error){
       if(error.status!==403||error.rateLimited)throw error;
@@ -579,8 +579,14 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
         journal(state,'workflow-switched-off',{files,message:'Switched off on GitHub, so CX does not wait for its jobs'});
       }
       if(required.length||drafts.length){
-        const result=await actionsJobs(root,head,actions,required,source==='actions',drafts);
-        ({started:actions,jobs:observations,skippedJobs,notStarted}=result);
+        const fallback=source==='actions',result=await actionsJobs(root,head,actions,required,fallback,drafts),{started,notStarted}=result;
+        ({jobs:observations,skippedJobs}=result);
+        // The newest run for the pull request itself says what GitHub does with a draft.
+        draftRuns=[...started,...notStarted].filter(run=>run.event==='pull_request'&&drafts.some(row=>row.file===run.file)).map(run=>({file:run.file,id:run.id,skipped:notStarted.includes(run)}));
+        // For the result, only the newest run of a workflow counts that has started a job. It can have cancelled the others. A
+        // discovered job needs the run for the pull request in any case.
+        const each=run=>fallback||required.some(check=>check.file&&check.file===run.file);
+        actions=started.filter(run=>each(run)||!started.some(other=>other.workflow===run.workflow&&other.id>run.id));
       }
     }catch(error){
       if(error.githubRead)throw error;
@@ -603,11 +609,11 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       const rows=observations.filter(row=>matchesCheck(check,row)),open=rows.filter(row=>row.status!=='completed'||row.conclusion!=='success');
       if(rows.length)return open.length>0&&open.every(row=>row.notStarted);
       return drafts.some(({file,late,names,starts})=>(names.includes(check.context)||starts.some(start=>check.context.startsWith(start)))&&
-        (notStarted.some(run=>run.file===file)||late&&!actions.some(run=>run.file===file&&run.event==='pull_request')));
+        (draftRuns.find(run=>run.file===file)?.skipped??late));
     };
     const afterDraft=draft&&missing.length>0&&passed&&missing.every(afterReady)?missing.map(check=>check.context):null;
     const unstarted=successful?[]:await withoutMachine(state,head,root,actions);
-    return {head,source,required,observations,statuses:commits,actions,successful,missing,...(afterDraft&&{afterDraft:[...new Set(afterDraft)]}),...(unstarted.length&&{unstarted}),generation:digest({source,required,observations,commits,actions})};
+    return {head,source,required,observations,statuses:commits,actions,successful,missing,...(draftRuns&&{draftRuns,lastRun:Math.max(0,...draftRuns.map(run=>run.id),...actions.map(run=>run.id))}),...(afterDraft&&{afterDraft:[...new Set(afterDraft)]}),...(unstarted.length&&{unstarted}),generation:digest({source,required,observations,commits,actions})};
   }
   async function feedback(state,head){const reviews=new Map();const g=state.github,root=base(state);const sources=[];
     let bytes = 0;
@@ -1009,7 +1015,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     g.review={head:decision.head,revision:state.revision,coordinator:state.coordinator,fingerprint:g.fingerprint,contentHash:digest([g.snapshot.title,g.snapshot.body]),checkGeneration:g.snapshot.checks.generation,required:g.snapshot.checks.required,feedbackGeneration:g.snapshot.feedbackGeneration,completeIssue:decision.completeIssue===true,at:new Date().toISOString()};state.accepted={...state.accepted,github:g.review};save(state);
     if(!state.brief.actions.includes('merge')){state.status='completed';save(state);return true;}
     if(g.snapshot.draft){
-      const seen=Math.max(0,...g.snapshot.checks.actions.map(run=>run.id));
+      const seen=g.snapshot.checks.lastRun||0;
       await write(state,'ready',{head:decision.head,seen},()=>api('POST','graphql',{query:'mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{id isDraft}}}',variables:{id:g.snapshot.nodeId}}));
       // Readiness can enqueue work after the mutation returns. Give those
       // events a refresh cycle before considering a conditional run absent.
@@ -1030,10 +1036,10 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
   }
   // Files of workflows that start when a draft is marked ready, and whose run has not appeared yet.
   async function lateWorkflows(state) {
-    const g=state.github,{actions}=g.snapshot.checks;
+    const g=state.github,{draftRuns=[]}=g.snapshot.checks;
     const ready=g.writes.findLast(row=>row.kind==='ready'&&row.outcome==='confirmed'&&row.payload.head===g.snapshot.head);
     if(!ready || now()-Date.parse(ready.confirmedAt)>=READY_WAIT) return [];
-    const files=draftWorkflows(state).filter(row=>row.ready&&!actions.some(run=>run.file===row.file&&run.event==='pull_request'&&run.id>(ready.payload.seen||0))).map(row=>row.file);
+    const files=draftWorkflows(state).filter(row=>row.ready&&!draftRuns.some(run=>run.file===row.file&&run.id>(ready.payload.seen||0))).map(row=>row.file);
     if(!files.length) return files;
     const off=await switchedOff(base(state));
     return files.filter(file=>!off.has(file));
