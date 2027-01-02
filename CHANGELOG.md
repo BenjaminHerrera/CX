@@ -33,7 +33,7 @@ A bug fix release. It solves all open issues, and everything that was still open
 - A conversation does not get the same notice twice, and two workflows that stop at the same moment wait for each other. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
 - An issue that waits shows the limits that it will get, and CX looks at a board sooner after a failed read. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
 - **Checks that do not run on drafts no longer stop an issue,** also if GitHub requires them. CX marks the draft ready and waits for them before
-  the merge. See [Requirements](docs/WORKFLOWS.md#github-requirements). ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
+  the merge. See [Requirements](docs/WORKFLOWS.md#before-you-start). ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
 - **CX sees checks that start only when a pull request is ready** before it merges. If one starts even later, CX waits for it before it closes
   the issue, and you can finish the issue if it failed. ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
 - **A workflow that is switched off in the Actions tab holds nothing up.** ([#60](https://github.com/BenjaminHerrera/CX/issues/60))
