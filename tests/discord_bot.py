@@ -2527,6 +2527,40 @@ class Handover(Case):
         self.assertEqual(term.prompts, ['\n[Image #1] photo'])
         await self.until(lambda: self.talk.driver.client, 4)
 
+    async def test_open_claude_draft_that_is_scrolled_away(self):
+        """Blank lines can fill the whole input, and the text stands above or below them."""
+        await self.shared_claude()
+        term = self.term
+        long = ' '.join(f'word{i:03d}' for i in range(150))
+        for end in ('\n'*7, '\n'*7 + '  '):
+            for text in ('hello', long):
+                with self.subTest(end=end[-2:], text=text[:10]):
+                    term.draft = draft = 'my secret draft' + end
+                    await self.send(text)
+                    for _ in range(5):
+                        term.tick()
+                    self.assertEqual(term.prompts[-1:], [text])
+                    self.assertEqual((term.draft, term.stashed), (draft, ''))
+                    term.hook('Stop')
+                    await self.quiet(self.bot, self.channel)
+        composer, renewal = module.sessions.terminal.composer, __import__('cx_renew').Renewal.unsettled
+
+        def shown(above, below, *rows):
+            view = screen.Pane(80, 24, lambda data: None)
+            view.feed('\r\n'.join(['', above.ljust(80, '─'), *rows, below.ljust(80, '─'), '  auto mode on', '\x1b[3;3H']).encode())
+            return view
+        for above, below, *rows in (('', '─── ↓ 3 more ', '❯', '', ''), ('─── ↑ 2 more ', '', '  ', '  '), ('─── ↑ 2 more ', '─── ↓ 3 more ', '  ', '  ')):
+            view = shown(above, below, *rows)
+            self.assertTrue(composer(view.screen)[0])
+            bridge = SimpleNamespace(local=1, terminal=SimpleNamespace(display=SimpleNamespace(pane=lambda _: view)))
+            with mock.patch.dict(os.environ, CX_AGENT='claude'):
+                self.assertTrue(renewal(SimpleNamespace(force=False, heard=0, typed=time.time(), bridge=bridge)))
+        self.assertEqual(composer(shown('', '', '❯', '', '').screen)[0], '')
+        # Text below the visible rows is not what CX has pasted.
+        term.delivery.request, term.delivery.pasted, term.delivery.stashed, term.delivery.hint = dict(text='the end', images=[]), 1, False, None
+        self.assertFalse(term.delivery.ready(composer(shown('', '─── ↓ 3 more ', '❯ the end').screen), 80, False))
+        self.assertTrue(term.delivery.ready(composer(shown('', '', '❯ the end').screen), 80, False))
+
     async def test_open_claude_other_themes_and_names(self):
         await self.shared_claude()
         term = self.term
