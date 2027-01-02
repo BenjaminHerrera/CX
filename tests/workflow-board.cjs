@@ -339,9 +339,9 @@ async function main() {
     assert.equal(batch.plan[1].parked, true);
   });
   await test('the owner hears once about a chosen column that is gone, and can choose others', async () => {
-    const {dir, batch, hub, source, later, notes} = setup({1:['Blocking'], 2:['Todo']}), reply = randomUUID();
+    const {dir, batch, hub, source, later, notes, clock} = setup({1:['Blocking'], 2:['Todo']}), reply = randomUUID();
     const ask = async (columns, more = {}) => {
-      fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify({columns, reply, ...more}));
+      fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify({columns, reply, until:clock.now / 1000 + 30, ...more}));
       const added = await source(), file = path.join(dir, 'reply-' + reply + '.json'), answer = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file,'utf8')) : null;
       if (answer) fs.unlinkSync(file);
       return [added, answer];
@@ -349,18 +349,22 @@ async function main() {
     batch.board.columns = ['Todo','Blocking'];
     rename(hub, 'Blocking', 'Blocked');  // Before CX knew its ID
     for (let look = 0; look < 3; look++) { await source(true); later(6); }
-    assert.match(batch.board.missing, /^The board has no column "Blocking"\. It has: "Backlog", "Todo", "In Progress", "Blocked", /);
+    assert.deepEqual([batch.board.missing, batch.board.has.startsWith('"Backlog", "Todo", "In Progress", "Blocked", ')], ['The board has no column "Blocking"', true]);
+    rename(hub, 'In review', 'Review');  // Another column does not make it a new problem.
+    await source(true);
+    later(6);
+    assert.ok(batch.board.has.includes('"Review"'));
     assert.equal(notes.filter(([kind]) => kind === 'columns-missing').length, 1);
     assert.deepEqual([batch.plan[0].parked, batch.board.taken], [true, ['Todo']]);
     // A mistake changes nothing and says what the board has.
     const [, wrong] = await ask(['Todo','Blokced']);
-    assert.match(wrong.error, /no column "Blokced"/);
+    assert.match(wrong.error, /no column "Blokced"\. It has: "Backlog", "Todo"/);
     assert.deepEqual(batch.board.columns, ['Todo','Blocking']);
     assert.deepEqual(await ask(['blocked','Todo']), [true, {ok:true, columns:['Blocked','Todo']}]);
     assert.deepEqual([batch.plan[0].parked, batch.board.missing, batch.board.wanted], [undefined, undefined, undefined]);
     // Without the board, nobody waits. CX takes them later and says then what is missing.
     const fail = {current:{message:'Something went wrong'}}, other = setup({1:['Todo']}, {fail});
-    fs.writeFileSync(path.join(other.dir, `add-${randomUUID()}.json`), JSON.stringify({columns:['Done','Gone'], reply}));
+    fs.writeFileSync(path.join(other.dir, `add-${randomUUID()}.json`), JSON.stringify({columns:['Done','Gone'], reply, until:other.clock.now / 1000 + 30}));
     await other.source();
     const said = () => { const file = path.join(other.dir, 'reply-' + reply + '.json'), exists = fs.existsSync(file), value = exists && JSON.parse(fs.readFileSync(file,'utf8')); if (exists) fs.unlinkSync(file); return value; };
     assert.deepEqual([said(), other.batch.board.wanted], [{ok:true, later:true}, {columns:['Done','Gone']}]);
@@ -369,6 +373,29 @@ async function main() {
     await other.source();
     assert.deepEqual([other.batch.board.columns, other.batch.board.wanted, said()], [['Done','Gone'], undefined, false]);
     assert.match(other.batch.board.missing, /no column "Gone"/);
+    // The same if the batch was busy until nobody waited any more.
+    assert.deepEqual(await ask(['Todo','Redy'], {until:clock.now / 1000 + 1}), [false, null]);
+    assert.deepEqual([batch.board.columns, batch.board.missing], [['Todo','Redy'], 'The board has no column "Redy"']);
+    // A second choice replaces the first one, and both get an answer.
+    const first = randomUUID(), replies = () => fs.readdirSync(dir).filter(name => name.startsWith('reply-')).sort();
+    fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify({columns:['Backlog'], reply:first, until:clock.now / 1000 + 30}));
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.deepEqual((await ask(['Todo']))[1], {ok:true, columns:['Todo']});
+    assert.deepEqual(replies(), ['reply-' + first + '.json']);
+    fs.unlinkSync(path.join(dir, replies()[0]));
+    // GitHub hangs. The answer does not wait for it.
+    const slow = setup({1:['Todo']}), {execute} = slow.hub;
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    slow.hub.execute = null;
+    const hanging = batchSource(slow.batch, slow.dir, {saveBatch() {}, wake() {}, note() {}, backend:{list:async () => []}, execute:async (...given) => { await held; return execute(...given); }, now:() => slow.clock.now});
+    fs.writeFileSync(path.join(slow.dir, `add-${randomUUID()}.json`), JSON.stringify({columns:['Todo'], reply, until:slow.clock.now / 1000 + 4.02}));
+    const step = hanging(), file = path.join(slow.dir, 'reply-' + reply + '.json');
+    for (let tries = 0; tries < 200 && !fs.existsSync(file); tries++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.deepEqual(JSON.parse(fs.readFileSync(file,'utf8')), {ok:true, later:true});
+    release();
+    await step;
+    assert.deepEqual([slow.batch.board.columns, slow.batch.board.wanted], [['Todo'], undefined]);
     delete batch.board;
     assert.deepEqual((await ask(['Todo']))[1], {error:'This queue has no board'});
   });

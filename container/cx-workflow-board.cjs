@@ -111,7 +111,7 @@ function chosen(board, columns, ids = {}) {
     }
   }
   const quoted = list => list.slice(0,20).map(name => '"' + String(name).slice(0,60) + '"').join(', ');
-  return {columns:names, ids:known, ...(missing.length && {missing:'The board has no column ' + quoted(missing) + '. It has: ' + quoted(board.options.map(row => row.name))})};
+  return {columns:names, ids:known, ...(missing.length && {missing:'The board has no column ' + quoted(missing), has:quoted(board.options.map(row => row.name))})};
 }
 
 // Open issues in the order of the board.

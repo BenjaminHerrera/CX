@@ -787,7 +787,7 @@ class Queue:
             if incident['trigger'] != error:
                 self.close('columns', 'The columns are there' if not error else 'The reason changed', incident)
         if error:
-            self.incident('columns', 'queue', error, f'This queue was told which columns count. {error}. It takes no cards from a column that is not there. To choose again: cx workflows supervise {self.record["id"][:8]} --board-status "NAME,NAME"', owner=True)
+            self.incident('columns', 'queue', error, f'This queue was told which columns count. {error}. It has: {board.get("has")}. CX takes no cards from a column that is not there. To choose again: cx workflows supervise {self.record["id"][:8]} --board-status "NAME,NAME"', owner=True)
         trigger = digest(sorted(refused.items()))
         for incident in self.open('refused'):
             if incident['trigger'] != trigger:
@@ -2248,6 +2248,12 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
         known = store.read(f'{identity}.json')
         if args.add and check_options(args) and known['kind'] == 'batch' and ('--project' not in arguments or known['project'] == project):
             print(other_checks(store, data_home, cx, identity, args))  # First, so that the new issues start with them. A mistake adds nothing.
+        if args.board_status and args.stop:
+            raise Problem('Use --stop without --board-status')
+        if args.board_status and not known.get('board'):
+            raise Problem('This queue has no board, so --board-status does not fit')
+        if args.board_status and ('--project' not in arguments or known['project'] == project):
+            print(other_columns(store, data_home, cx, identity, args))
         if args.add and (args.limits or args.limits_for or args.max_rounds) and known['kind'] == 'batch' and ('--project' not in arguments or known['project'] == project):
             print(other_limits(store, data_home, cx, identity, args))
         with store.editing(identity, 'cx: the supervisor is just looking at this queue. Waiting for it ...'):
@@ -2891,8 +2897,11 @@ def ask_batch(store, data_home, cx, identity, value, event, details, what):
         store.event(record, event, **details)
         store.write(f'{identity}.json', record)
     run = runner(cx, settings_of(store, record))
-    asked = request(run, record, dict(value, reply=reply))
+    asked = request(run, record, dict(value, reply=reply, until=time.time() + REPLY))
     code, output, errors = run('workflows', 'list', record['project'], '--batch', identity, '--json')
+    if code == 0 and json.loads(output).get('saved') == 'cancelled':
+        asked.unlink(missing_ok=True)
+        raise Problem('This queue was cancelled. Start a new one')
     if code == 0 and not json.loads(output)['alive']:
         code, output, errors = run('workflows', 'issues', '--resume', identity, '--project', record['project'], '--authorize', '--background', '--supervised', timeout=600)
         if code:
