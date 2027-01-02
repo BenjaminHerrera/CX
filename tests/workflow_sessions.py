@@ -2615,6 +2615,10 @@ class RemovalTests(unittest.TestCase):
 
     def test_a_conversation_from_another_folder_is_free_during_a_start(self):
         from cx_workflows import native_claim, start_message
+        # Docker does not answer here. A real one could confirm that this start is over.
+        silent = patch('cx_workflows.subprocess.run', side_effect=OSError())
+        silent.start()
+        self.addCleanup(silent.stop)
         worktree = f'/cx-env/workflows/{B}/worktree'
         for agent in ('codex', 'claude'):
             history = self.home/'history'/agent
