@@ -65,11 +65,12 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  }
  if(role==='acceptance')text=JSON.stringify({head,action:'approve',summary:'Accepted',feedback:''});
  if(role==='coordinator'){
+ const weighs=input.includes('The owner has changed the accepted brief after the last work');
  const countFile=path.join(process.cwd(),'.git-fixture-review');
  const count=Number(fs.existsSync(process.env.CX_FIXTURE_COUNT)?fs.readFileSync(process.env.CX_FIXTURE_COUNT):0);
  fs.writeFileSync(process.env.CX_FIXTURE_COUNT,String(count+1));
  if((process.env.CX_FIXTURE_MODE==='review-feedback'&&count===0)||(process.env.CX_FIXTURE_MODE==='approval-feedback'&&count===1))fs.appendFileSync(process.env.CX_FIXTURE_SPOOL,JSON.stringify({event:'review_comment',deliveryId:'arrived-during-review',data:{body:'PENDING_REVIEW_MARKER'}})+'\\n');
- const action=process.env.CX_FIXTURE_MODE==='approve'?'approve':process.env.CX_FIXTURE_MODE==='blocked'?(count===0?'blocked':count===1?'implement':'approve'):count===0?'implement':process.env.CX_FIXTURE_MODE==='corrections'?'revise':process.env.CX_FIXTURE_MODE==='wait'&&count===1?'wait':'approve';
+ const action=weighs?(input.includes('Also print the name')?'revise':'wait'):process.env.CX_FIXTURE_MODE==='approve'?'approve':process.env.CX_FIXTURE_MODE==='blocked'?(count===0?'blocked':count===1?'implement':'approve'):count===0?'implement':process.env.CX_FIXTURE_MODE==='corrections'?'revise':process.env.CX_FIXTURE_MODE==='wait'&&count===1?'wait':'approve';
  const leak=process.env.CX_FIXTURE_MODE==='leak'?' '+process.env.CX_FIXTURE_LEAK:'';
  text=JSON.stringify({action,head,summary:leak?'Fixture verdict'+leak:action==='blocked'?'Scope change needs an owner decision: also refactor the parser':'Fixture verdict',feedback:leak?'Feedback'+leak:action==='blocked'?'Unresolved: widen scope to the parser refactor?':'Stay in accepted scope'});
  }
@@ -343,11 +344,13 @@ for(const platform of ['codex','claude']){
     advance:(state,decision,{localAccept})=>localAccept(state,decision,decision.head)});
    delete require.cache[modulePath];runtime=require(modulePath);
   }finally{github.createBackend=original;require.cache[modulePath]=cached;}
-  for(const mode of ['interrupted','interrupted-correction','flaky','settled','open']){
+  // What follows a new brief. A worker comes first only if the coordinator says so, or if only the limit has changed and findings are open.
+  const after={settled:['reviewer','acceptance'],open:['reviewer'],note:['coordinator','reviewer','acceptance'],wanted:['coordinator','implementer','reviewer'],raised:['implementer','reviewer']};
+  for(const mode of ['interrupted','interrupted-correction','flaky',...Object.keys(after)]){
    reset(mode);
    const marker=path.join(temp,randomUUID());
    const script="const fs=require('node:fs');fs.appendFileSync(process.argv[1],'x');if(fs.statSync(process.argv[1]).size<=2)process.exit(1)";
-   const state=fixture({...baseBrief,platform,limits:{correctionRounds:mode==='flaky'?1:2},
+   const state=fixture({...baseBrief,platform,limits:{correctionRounds:mode==='flaky'?1:['note','wanted'].includes(mode)?3:2},
     checks:mode==='flaky'?[{name:'probe',argv:[process.execPath,'-e',script,marker]}]:baseBrief.checks,
     github:{repository:'owner/repo',branch:'feature/task',pr:7,requiredChecks:[]},watch:['file','--path',path.join(repo,'README')]});
    const dir=path.join(storage,state.id),file=path.join(dir,'state.json');
@@ -401,28 +404,39 @@ for(const platform of ['codex','claude']){
     // The worker changed nothing twice, and a fresh reviewer judged that each time. Then somebody else has to decide.
     assert.match(result.decisions,/^Reviewer and worker do not agree.*Missing output.*Worker: Implemented no-op/);
     const brief=path.join(dir,'updated.json'),log=console.log;
-    fs.writeFileSync(brief,JSON.stringify({...state.brief,objective:mode==='settled'?'Treat as a note':'Still fix the output'}));
+    fs.writeFileSync(brief,JSON.stringify(mode==='raised'?{...state.brief,limits:{...state.brief.limits,correctionRounds:3}}:mode==='wanted'?{...state.brief,decisions:[...state.brief.decisions,'Also print the name']}:
+     {...state.brief,objective:mode==='open'?'Still fix the output':'Treat as a note'}));
     try{
      console.log=()=>{};
      await runtime.main(['revise',state.id,'--brief',brief,'--authorize']);
      await runtime.main(['resume',state.id]);
     }finally{console.log=log;}
     result=JSON.parse(fs.readFileSync(file));
-    assert.equal(result.corrections,2);
+    assert.equal(result.corrections,after[mode].includes('implementer')?3:2);
    }
    const turns=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);
    // The coordinator settles the repeated finding once, before anybody is asked. The reviewer gets the worker's answer, the decision and the revised brief.
    if(mode!=='flaky'){
-    assert.deepEqual(turns.map(row=>row.role),['reviewer','implementer','reviewer','coordinator','implementer','reviewer','reviewer',...mode==='open'?[]:['acceptance']],result.error);
+    assert.deepEqual(turns.map(row=>row.role),['reviewer','implementer','reviewer','coordinator','implementer','reviewer',...after[mode]],result.error);
     assert.doesNotMatch(turns[0].input,/The worker made no new commit/);
     assert.match(turns[2].input,/The worker made no new commit since the last review and answers.*"answer":"Implemented no-op fixture/s);
     assert.match(turns[3].input,/did not settle what is in "open"|did not settle what is in \\"open\\"/);
     assert.match(turns[5].input,/The coordinator of this issue has decided about an open finding/);
    }else assert.deepEqual(turns.map(row=>row.role),['reviewer','implementer','reviewer','acceptance'],result.error);
+   const [next,worker]=turns.slice(6);
+   if(after[mode]?.[0]==='coordinator')assert.match(next.input,mode==='wanted'?/"changes":\{"decisions":\{"removed":\[\],"added":\["Also print the name"\]\}\}/:/"changes":\{"objective":\{"removed":\["Fixture"\],"added":\["Treat as a note"\]\}\}/);
    if(mode==='open'){
     assert.match(turns.at(-1).input,/Still fix the output/);
     assert.equal(result.status,'blocked');
     assert.match(result.error,/2 used, limit 2/);
+   }else if(after[mode]?.includes('implementer')){
+    // The worker gets the new brief and the findings, and its result is reviewed.
+    const given=mode==='wanted'?worker:next;
+    assert.match(given.input,mode==='wanted'?/Also print the name/:/"correctionRounds":3/);
+    assert.match(given.input,/Missing output/);
+    assert.equal(result.status,'blocked');
+    assert.match(result.decisions,/3 used, limit 3/);
+    assert.equal(result.preset.revised,undefined);
    }else assert.equal(result.accepted.head,implementation);
   }
  });
@@ -1867,7 +1881,7 @@ await test('another tier keeps approvals and continues only what stopped at a li
   [blocked('Which colour should it have?'),false,false],
   [blocked('PR catch-up limit reached after 10 updates.',{github:{catchUps:10,merge:{commit:'c'}}}),false,false],
  ])assert.deepEqual([goesOnWith(state,'extended'),goesOnWith(state,'marathon')],[extended,marathon],state.error||state.decisions);
- // What stands still goes on with a new review of the same commit. A question stays, and later work uses the new limits.
+ // What stands still goes on with the same commit. A question stays, and later work uses the new limits.
  const put=state=>{fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(state));return state.id;};
  const read=id=>JSON.parse(fs.readFileSync(path.join(storage,id,'state.json'),'utf8'));
  const stopped=put(blocked('Correction round limit reached (10 used, limit 10).',{corrections:10}));

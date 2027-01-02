@@ -507,7 +507,7 @@ function takeChecks(state) {
     journal(state, 'brief-revised', {revision:state.revision, authorization:'owner, other checks'});
     save(state);
   } else {
-    reviseState(state, brief);
+    reviseState(state, brief, {words:false});
     reviewAgain(state);
     delete state.batchRevisionPending;
     state.status = 'ready';
@@ -612,7 +612,7 @@ function correctChecks(id, change) {
     const brief = correctedBrief(state, change);
     if (!brief) return 'nothing to change';
     if (state.preset && !state.preset.posted && !['blocked','paused'].includes(state.status)) state.status = 'paused';
-    reviseState(state, brief);
+    reviseState(state, brief, {words:false});
     reviewAgain(state);
     save(state);
     if (state.batchId && state.status === 'paused') { state.batchContinue = randomUUID(); save(state); }
@@ -620,7 +620,7 @@ function correctChecks(id, change) {
   } finally { lease.release(); }
 }
 
-function reviseState(state,brief) {
+function reviseState(state,brief,{words=true}={}) {
   if (state.preset && !state.preset.posted) {
     if (!['blocked','paused'].includes(state.status) || state.active || state.preset.authored) throw Error('Issue planning must finish before revision');
     // Owner clarification can include path approvals while the rest of the plan stays fixed.
@@ -644,6 +644,8 @@ function reviseState(state,brief) {
   if (!state.active && !state.github?.intent) delete state.error;
   if (state.preset?.roundStartHead && state.implemented && state.preset.roundStartHead === state.currentHead && !state.active)
     state.preset.retryImplementation = true;
+  // The brief of the last work, for the coordinator. See `workAfterRevision`. A note about other checks asks for no other work.
+  if (state.preset && state.implemented) state.preset.revised = {from:state.revision, words:false, ...state.preset.revised, ...(words && {words:true})};
   if (state.preset) state.preset.plan.approvedSensitivePaths = brief.approvedSensitivePaths || [];
   if (state.checkPasses) state.checkPasses = state.checkPasses.filter(row =>
     brief.checks?.some(check => check.name === row.name && row.digest === checkDigest({...state,brief},check,row.head)));
@@ -2569,6 +2571,34 @@ function standstillQuestion(state, decision) {
     `Still open: ${redact(leftOpen(state,decision).words).replace(/\s+/g,' ').trim().slice(0,1600).replace(/[.?!]?$/,'.')} How should the next round proceed?`;
 }
 
+// A new brief for a commit. Its complete review takes as long as the work itself, so CX first finds out whether a worker has to go
+// on in every case: the last review of this commit has left findings open, or the coordinator says so. That only brings work, and
+// what the worker delivers is reviewed as always. In every other case, the commit gets its checks and its review at once.
+async function workAfterRevision(state, head, signal, turn = ask) {
+  const p = state.preset, revised = p?.revised, base = state.reviewBase || state.base;
+  if (!revised || !state.implemented) return;
+  let more;
+  if (head !== base && state.corrections < correctionLimit(state)) {
+    const {brief:before} = JSON.parse(fs.readFileSync(path.join(location(state.id),'revisions',revised.from + '.json'),'utf8'));
+    const without = (one, other) => [one ?? []].flat().filter(text => ![other ?? []].flat().includes(text));
+    const changes = (revised.words ? narrativeFields : []).map(key => [key, {removed:without(before[key],state.brief[key]), added:without(state.brief[key],before[key])}])
+      .filter(([, {removed, added}]) => removed.length || added.length);
+    if (changes.length) {
+      const result = await turn(state,'coordinator',{head, base, ledger:findingsFor(p), review:state.feedback, report:state.report, changes:Object.fromEntries(changes),
+        instruction:'The owner has changed the accepted brief after the last work, see "changes". Only decide what comes next for this commit. ' +
+          'Return revise if its content has to change, because of the new text or because of an open finding in "ledger" that the new text does not settle. Say in feedback exactly what the next worker has to change or to prove. ' +
+          'Return wait if the commit can be right as it is. Then CX runs the checks, and a fresh reviewer looks at it. You cannot approve here.'},signal);
+      if (git(state.worktree,['rev-parse','HEAD']) !== head) throw Error('Head changed during review');
+      journal(state,'revision-weighed',{action:result.action, summary:redact(result.summary).slice(0,240)});
+      if (['revise','implement'].includes(result.action)) more = {summary:result.summary, feedback:[result.feedback, state.feedback].filter(Boolean).join('\n\n')};
+    } else if (p.review?.head === head && p.review.blocked) more = {summary:'The last review has left findings open', feedback:state.feedback || p.review.body};
+  }
+  delete p.revised;
+  if (!more) return;
+  reviewAgain(state);
+  return {head, action:'revise', ...more};
+}
+
 async function reviewIssue(state, backend, head, signal, turn = ask) {
   const p = state.preset;
   const decision = (action, summary, feedback = '', fallback) => ({head, action, summary, feedback, [cxReason]:{fallback}});
@@ -2858,7 +2888,7 @@ function changeTier(id, tier, mark, more = {}) {
     takeTier(state, tier);
     if (same) { save(state); return 'nothing to change'; }  // Only the choice is noted, so that it does not count again after a new brief.
     if (!goesOn) return state.status === 'blocked' ? 'after its question is answered' : 'when it goes on';
-    // As with a new brief that only raises this limit: the same commit gets a new review, and the work goes on from there.
+    // As with a new brief that only raises this limit: a worker goes on with open findings. Otherwise, the same commit gets a new review.
     reviseState(state, structuredClone(state.brief));
     reviewAgain(state);
     if (state.batchId && state.status === 'paused') state.batchContinue = randomUUID();
@@ -3590,7 +3620,7 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
           correction = nativeSpawn.enabled(state.brief) ? 'native' : 'independent';
           state.corrections++;
         }
-        if (state.preset) delete state.preset.retryImplementation;
+        if (state.preset) { delete state.preset.retryImplementation; delete state.preset.revised; }  // The worker reads the brief as it is now.
         delete state.manualCheckRecovery;
         // A worker can change ignored files or packages without a commit.
         state.checkPasses = [];
@@ -3627,7 +3657,8 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
           state.checks=[];
           const reviewOnly=canReviewOnly(state,head) && state.reviewOnlyHead===head;
           if(!reviewOnly)delete state.reviewOnlyHead;
-          if(state.implemented || reviewOnly)for(const check of state.brief.checks || []) {
+          const more = await workAfterRevision(state,head,childController.signal);
+          if(!more && (state.implemented || reviewOnly))for(const check of state.brief.checks || []) {
             await runCheck(state,check,childController.signal);
             // Retry only a known failing exit, once, with the same clean tree.
             const failed = state.checks.at(-1);
@@ -3641,13 +3672,13 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
             state.corrections--;
             delete state.manualCheckRecovery;
           }
-          let decision = state.active.checkProblem ? {head,action:'blocked',summary:state.active.checkProblem,feedback:state.feedback || '',[cxReason]:{},...(state.active.checkTook && {[AT_LIMIT]:'checkSeconds'})}
+          let decision = more || (state.active.checkProblem ? {head,action:'blocked',summary:state.active.checkProblem,feedback:state.feedback || '',[cxReason]:{},...(state.active.checkTook && {[AT_LIMIT]:'checkSeconds'})}
             : state.preset && state.implemented ? await reviewIssue(state,backend,head,childController.signal)
             // Only the review of the published commit with its passed checks leads to the merge.
             : await (backend && state.github.pr && state.github.snapshot?.head===head && state.github.snapshot.checks?.successful ? verdict : ask)(state,'coordinator',{head,base:state.base,reviewOnly,report:state.report,checks:checkSummary(state.checks),
               ...(state.preset && (state.preset.rounds || state.nativeAbandonment || head!==state.base)?{ledger:findingsFor(state.preset),previousFeedback:state.feedback,
                 instruction:'Preserve existing commits and unfinished edits. Request implementation to finish or verify the work before PR review.'}:{}),
-              events:delivered.filter(row=>!backend || !['review','comment','review-comment','issue'].includes(row.event.event)),decisions:state.decisions,...(backend?{github:state.github.snapshot,githubWrites:state.github.writes}:{} )},childController.signal);
+              events:delivered.filter(row=>!backend || !['review','comment','review-comment','issue'].includes(row.event.event)),decisions:state.decisions,...(backend?{github:state.github.snapshot,githubWrites:state.github.writes}:{} )},childController.signal));
           if(decision.head!==head || decision.head!==git(state.worktree,['rev-parse','HEAD']))throw Error('Head changed during review');
           // A worker was interrupted, and the coordinator finds its work complete. Before CX 2.7.4, this ended in a question.
           const early = decision.action==='approve' && state.preset && !state.implemented;

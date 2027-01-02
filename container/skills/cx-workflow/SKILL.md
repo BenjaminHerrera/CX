@@ -139,8 +139,9 @@ for new issues or 3 for manual briefs). Use --max-rounds N or maxRounds for
 issues. Initial implementation, confirmed non-starts and local checks that
 pass when retried on the same commit cost no corrections. Unknown outcomes
 still count. If a worker makes no commit and failed checks now pass, CX
-returns the round and reviews again. A revised brief also triggers fresh
-review of an existing implementation before another worker is assigned.
+returns the round and reviews again. After a revised brief, the coordinator
+sends an existing commit to a worker if its content has to change, and otherwise
+to a fresh review.
 Watch reports role time and tokens. Mark completeIssue true only for
 authorized full completion. With the action close-issue, the last approval needs it, or
 CX asks before it merges anything. Relay issueReport questions and outcomes. Await

@@ -357,7 +357,7 @@ Existing workflows keep their saved limits and usage when CX is upgraded.
 | The issue demands evidence that no worker can deliver, for example from a physical device, a deployment or production data | Say whether it can be finished without it. CX asks this before the first worker starts, and never an assistant |
 | A [sensitive path](#sensitive-paths) changed | Review the files and approve exact paths in the brief |
 | The first worker made no commit at all | Revise the brief |
-| Reviewer and worker do not agree, and the worker changed nothing | Say whether it has to change or is fine as it is. The next reviewer gets your answer |
+| Reviewer and worker do not agree, and the worker changed nothing | Say whether it has to change or is fine as it is. [Your answer](#brief-revisions) then reaches a worker or a reviewer |
 | Two rounds in a row brought nothing new, also after the coordinator said how to go on. More with [higher limits](WORKFLOWS.md#limit-tiers) | Say how to continue, or allow more |
 | The round limit is reached | Choose a [higher tier](WORKFLOWS.md#limit-tiers) for the issue, raise `limits.correctionRounds` up to 100, or finish manually |
 | GitHub gave a check [no machine](#checks-without-a-machine) | Nothing. The issue waits and does not ask |
@@ -682,6 +682,11 @@ begins. If CX cannot take the brief after all, the issue stops with a question.
 - **Afterwards** the workflow is `paused`, the revision number goes up, and
   earlier approvals and test results no longer count. The old brief is kept.
   Used rounds are not given back.
+- **If an issue already has a commit,** the coordinator first decides whether its content has to
+  change. If so, a worker starts at once, without another review of the old commit. Otherwise
+  the commit gets its checks and a fresh review. A worker also starts at once if you only raised
+  a limit and the last review left findings open. CX reviews every result of a worker before
+  the merge.
 - **A single workflow** needs its running container. After a reboot, recover it
   first. `--resume` continues the workflow.
 - **An issue in a batch** cannot use `--resume`. Revise it, then resume the
